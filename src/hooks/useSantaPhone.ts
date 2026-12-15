@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   PhoneOutputPlayer,
-  encodeFloat32ToPcm16Base64,
+  encodeFloat32ToPcm16Buffer,
   playDtmfTone,
   playMagicTransferChime,
   startRingtoneLoop,
@@ -17,6 +17,14 @@ export type CallPhase =
   | "ended";
 
 export type ElfChoice = "1" | "2" | "3";
+
+export type IvrKind =
+  | "welcome"
+  | "elf_1"
+  | "elf_2"
+  | "elf_3"
+  | "not_understood"
+  | "goodbye";
 
 export interface CallTranscriptItem {
   id: string;
@@ -57,32 +65,47 @@ export function useSantaPhone() {
   const ringTimeoutRef = useRef<number | null>(null);
   const endedTimeoutRef = useRef<number | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const ivrWsRef = useRef<WebSocket | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const callSessionIdRef = useRef<number>(0);
+  const ivrRequestIdRef = useRef<number>(0);
+  const wakeLockRef = useRef<WakeLockSentinel | null>(null);
+  const needsSantaReconnectRef = useRef<boolean>(false);
+  const hasAutoReconnectedRef = useRef<boolean>(false);
   const ivrCacheRef = useRef<
     Map<string, { audioBase64: string; transcript: string }>
   >(new Map());
 
   const currentChildTranscriptIdRef = useRef<string | null>(null);
   const currentSantaTranscriptIdRef = useRef<string | null>(null);
+  const currentChildTextRef = useRef<string>("");
   const lastChildUtteranceRef = useRef<string>("");
 
   const waitingForResponseTimerRef = useRef<number | null>(null);
   const networkStallTimerRef = useRef<number | null>(null);
+  const ivrIdleTimerRef = useRef<number | null>(null);
+  const autoHangUpPollRef = useRef<number | null>(null);
+  const ivrStreamEndPollRef = useRef<number | null>(null);
   const speechStateRef = useRef<{
     speaking: boolean;
     startedAt: number;
     lastSoundAt: number;
     peakRms: number;
+    noiseFloor: number;
     handledSilenceForTurn: boolean;
+    streamActiveUntil: number;
+    preRoll: ArrayBuffer[];
   }>({
     speaking: false,
     startedAt: 0,
     lastSoundAt: 0,
     peakRms: 0,
+    noiseFloor: 0.005,
     handledSilenceForTurn: true,
+    streamActiveUntil: 0,
+    preRoll: [],
   });
   const lastLouderPromptAtRef = useRef<number>(0);
   const lastNetworkPromptAtRef = useRef<number>(0);
@@ -176,41 +199,67 @@ export function useSantaPhone() {
     []
   );
 
-  const fetchIvrAudio = useCallback(
-    async (kind: "welcome" | "elf_1" | "elf_2" | "elf_3") => {
-      const cached = ivrCacheRef.current.get(kind);
-      if (cached) return cached;
+  const fetchIvrAudio = useCallback(async (kind: IvrKind) => {
+    const cached = ivrCacheRef.current.get(kind);
+    if (cached) return cached;
 
-      const res = await fetch("./api/ivr-audio", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind }),
-      });
-      const contentType = res.headers.get("content-type") || "";
-      if (!contentType.includes("application/json")) {
-        throw new Error(
-          "Le serveur vocal du Pôle Nord n'est pas joignable depuis cet hébergement."
-        );
+    let lastError: Error | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 35000);
+      try {
+        const res = await fetch("./api/ivr-audio", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind }),
+          signal: controller.signal,
+        });
+        clearTimeout(timeout);
+
+        const contentType = res.headers.get("content-type") || "";
+        if (!contentType.includes("application/json")) {
+          throw new Error(
+            "Le serveur vocal du Pôle Nord n'est pas joignable depuis cet hébergement."
+          );
+        }
+        const data = (await res.json()) as {
+          audioBase64?: string;
+          transcript?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.audioBase64) {
+          throw new Error(
+            data.error ?? "Impossible de charger le message de l'Atelier."
+          );
+        }
+        const entry = {
+          audioBase64: data.audioBase64,
+          transcript: data.transcript ?? "",
+        };
+        ivrCacheRef.current.set(kind, entry);
+        return entry;
+      } catch (err: unknown) {
+        clearTimeout(timeout);
+        if (err instanceof DOMException && err.name === "AbortError") {
+          lastError = new Error(
+            "Délai dépassé lors de la connexion à l'Atelier du Père Noël."
+          );
+        } else {
+          lastError =
+            err instanceof Error
+              ? err
+              : new Error("Impossible de charger le message de l'Atelier.");
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
       }
-      const data = (await res.json()) as {
-        audioBase64?: string;
-        transcript?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.audioBase64) {
-        throw new Error(
-          data.error ?? "Impossible de charger le message de l'Atelier."
-        );
-      }
-      const entry = {
-        audioBase64: data.audioBase64,
-        transcript: data.transcript ?? "",
-      };
-      ivrCacheRef.current.set(kind, entry);
-      return entry;
-    },
-    []
-  );
+    }
+
+    throw (
+      lastError ?? new Error("Impossible de charger le message de l'Atelier.")
+    );
+  }, []);
 
   const cancelTimers = useCallback(() => {
     if (waitingForResponseTimerRef.current !== null) {
@@ -223,8 +272,360 @@ export function useSantaPhone() {
     }
   }, []);
 
+  const clearIvrAndAutoHangUpTimers = useCallback(() => {
+    if (ivrIdleTimerRef.current !== null) {
+      clearTimeout(ivrIdleTimerRef.current);
+      ivrIdleTimerRef.current = null;
+    }
+    if (autoHangUpPollRef.current !== null) {
+      clearInterval(autoHangUpPollRef.current);
+      autoHangUpPollRef.current = null;
+    }
+    if (ivrStreamEndPollRef.current !== null) {
+      clearInterval(ivrStreamEndPollRef.current);
+      ivrStreamEndPollRef.current = null;
+    }
+  }, []);
+
+  const closeIvrStreamSocket = useCallback(() => {
+    if (ivrWsRef.current) {
+      try {
+        ivrWsRef.current.onopen = null;
+        ivrWsRef.current.onmessage = null;
+        ivrWsRef.current.onerror = null;
+        ivrWsRef.current.onclose = null;
+        ivrWsRef.current.close();
+      } catch {
+        // ignore
+      }
+      ivrWsRef.current = null;
+    }
+  }, []);
+
+  const releaseWakeLock = useCallback(() => {
+    const sentinel = wakeLockRef.current;
+    wakeLockRef.current = null;
+    if (sentinel) {
+      void sentinel.release().catch(() => {});
+    }
+  }, []);
+
+  const acquireWakeLock = useCallback(async () => {
+    const isCallActiveNow = () =>
+      phaseRef.current !== "idle" && phaseRef.current !== "ended";
+    if (document.visibilityState !== "visible") return;
+    if (!isCallActiveNow()) return;
+    if (wakeLockRef.current && !wakeLockRef.current.released) return;
+
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinel> };
+    };
+    if (!nav.wakeLock?.request) return;
+
+    const activeSessionId = callSessionIdRef.current;
+    try {
+      const sentinel = await nav.wakeLock.request("screen");
+      if (
+        callSessionIdRef.current !== activeSessionId ||
+        !isCallActiveNow()
+      ) {
+        void sentinel.release().catch(() => {});
+        return;
+      }
+      wakeLockRef.current = sentinel;
+      sentinel.addEventListener("release", () => {
+        if (wakeLockRef.current === sentinel) {
+          wakeLockRef.current = null;
+        }
+      });
+    } catch {
+      // Browser / battery-saver mode may deny Wake Lock
+    }
+  }, []);
+
+  const playIvrKind = useCallback(
+    async (
+      kind: IvrKind,
+      options: {
+        speaker: "atelier" | "lutin";
+        label: string;
+        withSongBackdrop?: boolean;
+        onBeforeAudio?: () => Promise<void> | void;
+        onEnded?: () => void;
+        onError?: (message: string) => void;
+      }
+    ) => {
+      clearIvrAndAutoHangUpTimers();
+      closeIvrStreamSocket();
+      ivrRequestIdRef.current += 1;
+
+      const sessionId = callSessionIdRef.current;
+      const reqId = ivrRequestIdRef.current;
+      const isValid = () =>
+        callSessionIdRef.current === sessionId &&
+        ivrRequestIdRef.current === reqId;
+
+      const player = playerRef.current;
+      if (!player) return;
+
+      player.stopIvr();
+      player.clearPcmQueue();
+
+      const cached = ivrCacheRef.current.get(kind);
+      if (cached) {
+        try {
+          await options.onBeforeAudio?.();
+          if (!isValid()) return;
+          if (cached.transcript) {
+            appendTranscript(options.speaker, options.label, cached.transcript);
+          }
+          await player.playWavBase64(cached.audioBase64, {
+            withSongBackdrop: options.withSongBackdrop,
+            onEnded: () => {
+              if (isValid()) options.onEnded?.();
+            },
+          });
+        } catch (err: unknown) {
+          if (isValid()) {
+            options.onError?.(
+              err instanceof Error
+                ? err.message
+                : "Erreur audio avec l'Atelier du Père Noël."
+            );
+          }
+        }
+        return;
+      }
+
+      let receivedAudio = false;
+      let transcriptText = "";
+      let transcriptAppended = false;
+      let gateStarted = false;
+      let gateResolved = false;
+      let streamDone = false;
+      let fallbackTriggered = false;
+      const pendingPcm: string[] = [];
+      let noAudioFallbackTimer: number | null = null;
+
+      const clearNoAudioTimer = () => {
+        if (noAudioFallbackTimer !== null) {
+          clearTimeout(noAudioFallbackTimer);
+          noAudioFallbackTimer = null;
+        }
+      };
+
+      const startEndPolling = () => {
+        if (ivrStreamEndPollRef.current !== null) {
+          clearInterval(ivrStreamEndPollRef.current);
+        }
+        ivrStreamEndPollRef.current = window.setInterval(() => {
+          if (!isValid()) {
+            if (ivrStreamEndPollRef.current !== null) {
+              clearInterval(ivrStreamEndPollRef.current);
+              ivrStreamEndPollRef.current = null;
+            }
+            return;
+          }
+          if (!player.isPlayingPcmOrIvr()) {
+            if (ivrStreamEndPollRef.current !== null) {
+              clearInterval(ivrStreamEndPollRef.current);
+              ivrStreamEndPollRef.current = null;
+            }
+            player.stopMusicBackdrop();
+            options.onEnded?.();
+          }
+        }, 120);
+      };
+
+      const ensureGateAndFlush = () => {
+        if (gateStarted) return;
+        gateStarted = true;
+        void (async () => {
+          try {
+            await options.onBeforeAudio?.();
+            if (!isValid()) return;
+            gateResolved = true;
+            await player.ensureResumed().catch(() => {});
+            if (!isValid()) return;
+            if (transcriptText && !transcriptAppended) {
+              transcriptAppended = true;
+              appendTranscript(options.speaker, options.label, transcriptText);
+            }
+            if (options.withSongBackdrop) {
+              player.startMusicBackdrop();
+            }
+            while (pendingPcm.length > 0) {
+              const chunk = pendingPcm.shift()!;
+              player.enqueuePcm24k(chunk, false);
+            }
+            if (streamDone) {
+              startEndPolling();
+            }
+          } catch (err: unknown) {
+            if (isValid()) {
+              options.onError?.(
+                err instanceof Error
+                  ? err.message
+                  : "Erreur audio avec l'Atelier du Père Noël."
+              );
+            }
+          }
+        })();
+      };
+
+      const triggerHttpFallback = async () => {
+        if (fallbackTriggered || receivedAudio || !isValid()) return;
+        fallbackTriggered = true;
+        clearNoAudioTimer();
+        closeIvrStreamSocket();
+
+        try {
+          const entry = await fetchIvrAudio(kind);
+          if (!isValid()) return;
+          await options.onBeforeAudio?.();
+          if (!isValid()) return;
+          if (entry.transcript) {
+            appendTranscript(options.speaker, options.label, entry.transcript);
+          }
+          await player.playWavBase64(entry.audioBase64, {
+            withSongBackdrop: options.withSongBackdrop,
+            onEnded: () => {
+              if (isValid()) options.onEnded?.();
+            },
+          });
+        } catch (err: unknown) {
+          if (isValid()) {
+            options.onError?.(
+              err instanceof Error
+                ? err.message
+                : "Erreur audio avec l'Atelier du Père Noël."
+            );
+          }
+        }
+      };
+
+      try {
+        const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const wsUrl = new URL(
+          `./ws/ivr-stream?kind=${encodeURIComponent(kind)}`,
+          window.location.href
+        );
+        wsUrl.protocol = protocol;
+        const ws = new WebSocket(wsUrl.toString());
+        ivrWsRef.current = ws;
+
+        noAudioFallbackTimer = window.setTimeout(() => {
+          if (!receivedAudio && isValid()) {
+            void triggerHttpFallback();
+          }
+        }, 7500);
+
+        ws.onmessage = async (event) => {
+          if (!isValid()) return;
+          try {
+            const msg = JSON.parse(event.data as string) as {
+              type?: string;
+              text?: string;
+              data?: string;
+              audioBase64?: string;
+              message?: string;
+            };
+
+            if (msg.type === "transcript" && msg.text) {
+              transcriptText = msg.text;
+            } else if (msg.type === "wav" && msg.audioBase64) {
+              receivedAudio = true;
+              clearNoAudioTimer();
+              closeIvrStreamSocket();
+              ivrCacheRef.current.set(kind, {
+                audioBase64: msg.audioBase64,
+                transcript: transcriptText,
+              });
+              await options.onBeforeAudio?.();
+              if (!isValid()) return;
+              if (transcriptText && !transcriptAppended) {
+                transcriptAppended = true;
+                appendTranscript(options.speaker, options.label, transcriptText);
+              }
+              await player.playWavBase64(msg.audioBase64, {
+                withSongBackdrop: options.withSongBackdrop,
+                onEnded: () => {
+                  if (isValid()) options.onEnded?.();
+                },
+              });
+            } else if (msg.type === "pcm" && msg.data) {
+              if (!receivedAudio) {
+                receivedAudio = true;
+                clearNoAudioTimer();
+              }
+              if (gateResolved) {
+                player.enqueuePcm24k(msg.data, false);
+              } else {
+                pendingPcm.push(msg.data);
+                ensureGateAndFlush();
+              }
+            } else if (msg.type === "done") {
+              clearNoAudioTimer();
+              closeIvrStreamSocket();
+              streamDone = true;
+              if (gateResolved) {
+                startEndPolling();
+              }
+            } else if (msg.type === "error") {
+              clearNoAudioTimer();
+              closeIvrStreamSocket();
+              if (!receivedAudio) {
+                void triggerHttpFallback();
+              } else if (isValid()) {
+                options.onError?.(
+                  msg.message ?? "Erreur audio avec l'Atelier du Père Noël."
+                );
+              }
+            }
+          } catch {
+            // ignore malformed WS frames
+          }
+        };
+
+        ws.onerror = () => {
+          if (!receivedAudio && isValid()) {
+            void triggerHttpFallback();
+          }
+        };
+
+        ws.onclose = () => {
+          clearNoAudioTimer();
+          if (ivrWsRef.current === ws) {
+            ivrWsRef.current = null;
+          }
+          if (!receivedAudio && isValid()) {
+            void triggerHttpFallback();
+          } else if (receivedAudio && !streamDone && isValid()) {
+            streamDone = true;
+            if (gateResolved) {
+              startEndPolling();
+            }
+          }
+        };
+      } catch {
+        void triggerHttpFallback();
+      }
+    },
+    [
+      appendTranscript,
+      clearIvrAndAutoHangUpTimers,
+      closeIvrStreamSocket,
+      fetchIvrAudio,
+    ]
+  );
+
   const cleanupMediaAndSocket = useCallback(() => {
+    ivrRequestIdRef.current += 1;
+    needsSantaReconnectRef.current = false;
     cancelTimers();
+    clearIvrAndAutoHangUpTimers();
+    closeIvrStreamSocket();
+    releaseWakeLock();
 
     if (stopRingRef.current) {
       stopRingRef.current();
@@ -265,7 +666,13 @@ export function useSantaPhone() {
     }
     currentChildTranscriptIdRef.current = null;
     currentSantaTranscriptIdRef.current = null;
-  }, [cancelTimers]);
+    currentChildTextRef.current = "";
+  }, [
+    cancelTimers,
+    clearIvrAndAutoHangUpTimers,
+    closeIvrStreamSocket,
+    releaseWakeLock,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -294,13 +701,89 @@ export function useSantaPhone() {
     }, 1800);
   }, [cleanupMediaAndSocket]);
 
+  const playNotUnderstood = useCallback(async () => {
+    const sessionId = callSessionIdRef.current;
+    if (!playerRef.current || phaseRef.current !== "ivr_welcome") return;
+
+    setIsLoadingIvr(true);
+    setErrorMessage(null);
+
+    await playIvrKind("not_understood", {
+      speaker: "atelier",
+      label: "Atelier du Père Noël",
+      onBeforeAudio: () => {
+        if (
+          callSessionIdRef.current !== sessionId ||
+          phaseRef.current !== "ivr_welcome"
+        ) {
+          throw new Error("cancelled");
+        }
+        setIsLoadingIvr(false);
+      },
+      onEnded: () => {
+        if (
+          callSessionIdRef.current !== sessionId ||
+          phaseRef.current !== "ivr_welcome"
+        ) {
+          return;
+        }
+        clearIvrAndAutoHangUpTimers();
+        ivrIdleTimerRef.current = window.setTimeout(() => {
+          void playNotUnderstood();
+        }, 4500);
+      },
+      onError: (message) => {
+        if (callSessionIdRef.current !== sessionId) return;
+        if (message !== "cancelled") {
+          setIsLoadingIvr(false);
+          setErrorMessage(message);
+        }
+      },
+    });
+  }, [clearIvrAndAutoHangUpTimers, playIvrKind]);
+
+  const playAtelierGoodbyeAndHangUp = useCallback(async () => {
+    const sessionId = callSessionIdRef.current;
+    if (!playerRef.current || phaseRef.current !== "ivr_elf") return;
+
+    setIsLoadingIvr(true);
+    setErrorMessage(null);
+
+    await playIvrKind("goodbye", {
+      speaker: "atelier",
+      label: "Atelier du Père Noël",
+      onBeforeAudio: () => {
+        if (
+          callSessionIdRef.current !== sessionId ||
+          phaseRef.current !== "ivr_elf"
+        ) {
+          throw new Error("cancelled");
+        }
+        setIsLoadingIvr(false);
+      },
+      onEnded: () => {
+        if (callSessionIdRef.current !== sessionId) return;
+        clearIvrAndAutoHangUpTimers();
+        ivrIdleTimerRef.current = window.setTimeout(() => {
+          if (callSessionIdRef.current === sessionId) {
+            hangUp();
+          }
+        }, 350);
+      },
+      onError: () => {
+        if (callSessionIdRef.current === sessionId) {
+          setIsLoadingIvr(false);
+          hangUp();
+        }
+      },
+    });
+  }, [clearIvrAndAutoHangUpTimers, hangUp, playIvrKind]);
+
   const playElfChoice = useCallback(
     async (choice: ElfChoice) => {
       const sessionId = callSessionIdRef.current;
-      const player = playerRef.current;
-      if (!player) return;
+      if (!playerRef.current) return;
 
-      player.stopIvr();
       setPhase("ivr_elf");
       setElfChoice(choice);
       setIsLoadingIvr(true);
@@ -313,29 +796,38 @@ export function useSantaPhone() {
         "3": "Chorale des Lutins (Chanson)",
       };
 
-      try {
-        const entry = await fetchIvrAudio(kind);
-        if (callSessionIdRef.current !== sessionId) return;
-        setIsLoadingIvr(false);
-
-        if (entry.transcript) {
-          appendTranscript("lutin", labelMap[choice], entry.transcript);
-        }
-
-        await player.playWavBase64(entry.audioBase64, {
-          withSongBackdrop: choice === "3",
-        });
-      } catch (err: unknown) {
-        if (callSessionIdRef.current !== sessionId) return;
-        setIsLoadingIvr(false);
-        setErrorMessage(
-          err instanceof Error
-            ? err.message
-            : "Erreur audio avec l'Atelier des Lutins."
-        );
-      }
+      await playIvrKind(kind, {
+        speaker: "lutin",
+        label: labelMap[choice],
+        withSongBackdrop: choice === "3",
+        onBeforeAudio: () => {
+          if (callSessionIdRef.current !== sessionId) {
+            throw new Error("cancelled");
+          }
+          setIsLoadingIvr(false);
+        },
+        onEnded: () => {
+          if (
+            callSessionIdRef.current !== sessionId ||
+            phaseRef.current !== "ivr_elf"
+          ) {
+            return;
+          }
+          clearIvrAndAutoHangUpTimers();
+          ivrIdleTimerRef.current = window.setTimeout(() => {
+            void playAtelierGoodbyeAndHangUp();
+          }, 5000);
+        },
+        onError: (message) => {
+          if (callSessionIdRef.current !== sessionId) return;
+          if (message !== "cancelled") {
+            setIsLoadingIvr(false);
+            setErrorMessage(message);
+          }
+        },
+      });
     },
-    [appendTranscript, fetchIvrAudio]
+    [clearIvrAndAutoHangUpTimers, playAtelierGoodbyeAndHangUp, playIvrKind]
   );
 
   // When browser regains online connectivity mid-call, let Santa smoothly ask to change spot if needed
@@ -357,11 +849,42 @@ export function useSantaPhone() {
     const player = playerRef.current;
     if (!player) return;
 
+    ivrRequestIdRef.current += 1;
+    needsSantaReconnectRef.current = false;
+    clearIvrAndAutoHangUpTimers();
+    closeIvrStreamSocket();
     player.stopIvr();
     player.clearPcmQueue();
     cancelTimers();
+    if (processorRef.current) {
+      try {
+        processorRef.current.disconnect();
+        processorRef.current.onaudioprocess = null;
+      } catch {
+        // ignore
+      }
+      processorRef.current = null;
+    }
+    if (inputCtxRef.current) {
+      void inputCtxRef.current.close().catch(() => {});
+      inputCtxRef.current = null;
+    }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((track) => track.stop());
+      micStreamRef.current = null;
+    }
+    if (wsRef.current) {
+      try {
+        wsRef.current.onclose = null;
+        wsRef.current.close();
+      } catch {
+        // ignore
+      }
+      wsRef.current = null;
+    }
     santaHasRespondedThisTurnRef.current = false;
     lastChildUtteranceRef.current = "";
+    void acquireWakeLock();
 
     setIsLoadingIvr(false);
     setPhase("connecting_santa");
@@ -403,14 +926,20 @@ export function useSantaPhone() {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext })
         .webkitAudioContext;
-    const inputCtx = new AudioCtx({ sampleRate: 16000 });
+    let inputCtx: AudioContext;
+    try {
+      inputCtx = new AudioCtx({ sampleRate: 16000 });
+    } catch {
+      inputCtx = new AudioCtx();
+    }
     if (inputCtx.state === "suspended") {
       await inputCtx.resume();
     }
     inputCtxRef.current = inputCtx;
 
     const source = inputCtx.createMediaStreamSource(stream);
-    const processor = inputCtx.createScriptProcessor(1024, 1, 1);
+    // 2048 samples (~128ms at 16kHz) reduces WebSocket packet rate by 50% on weak mobile networks
+    const processor = inputCtx.createScriptProcessor(2048, 1, 1);
     processorRef.current = processor;
 
     const silentGain = inputCtx.createGain();
@@ -423,7 +952,21 @@ export function useSantaPhone() {
     const wsUrl = new URL("./ws/santa-live", window.location.href);
     wsUrl.protocol = protocol;
     const ws = new WebSocket(wsUrl.toString());
+    ws.binaryType = "arraybuffer";
     wsRef.current = ws;
+
+    speechStateRef.current = {
+      speaking: false,
+      startedAt: 0,
+      lastSoundAt: 0,
+      peakRms: 0,
+      noiseFloor: 0.005,
+      handledSilenceForTurn: true,
+      streamActiveUntil: 0,
+      preRoll: [],
+    };
+
+    let santaCallEnding = false;
 
     ws.onopen = () => {
       if (callSessionIdRef.current !== sessionId) {
@@ -437,9 +980,19 @@ export function useSantaPhone() {
     processor.onaudioprocess = (event) => {
       if (callSessionIdRef.current !== sessionId) return;
       const inputData = event.inputBuffer.getChannelData(0);
+      const st = speechStateRef.current;
 
       if (mutedRef.current) {
         setMicLevel(0);
+        if (st.speaking) {
+          st.speaking = false;
+          st.handledSilenceForTurn = true;
+          st.streamActiveUntil = 0;
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "speechEnded" }));
+          }
+        }
+        st.preRoll = [];
         return;
       }
 
@@ -450,64 +1003,88 @@ export function useSantaPhone() {
       const rms = Math.sqrt(sum / inputData.length);
       setMicLevel(Math.min(1, rms * 4.5));
 
-      if (ws.readyState === WebSocket.OPEN) {
-        const base64 = encodeFloat32ToPcm16Base64(inputData, inputCtx.sampleRate);
-        ws.send(JSON.stringify({ type: "audio", data: base64 }));
+      const now = Date.now();
+      const isSantaTalking = Boolean(playerRef.current?.isPlayingPcmOrIvr());
+      const speechThreshold = isSantaTalking
+        ? Math.max(0.028, st.noiseFloor * 3.0)
+        : Math.max(0.0075, st.noiseFloor * 1.9);
+      const isSpeechFrame = rms > speechThreshold;
+
+      // Adapt ambient noise floor gently only during quiet non-speech intervals
+      if (!isSpeechFrame && !isSantaTalking) {
+        st.noiseFloor = Math.min(
+          0.015,
+          Math.max(0.0035, st.noiseFloor * 0.96 + rms * 0.04)
+        );
       }
 
-      const now = Date.now();
-      const st = speechStateRef.current;
-      const isSantaTalking = Boolean(playerRef.current?.isPlayingPcmOrIvr());
+      const pcmBuffer = encodeFloat32ToPcm16Buffer(
+        inputData,
+        inputCtx.sampleRate
+      );
 
-      if (!isSantaTalking && phaseRef.current === "santa_live") {
-        if (rms > 0.009) {
-          if (!st.speaking) {
-            st.speaking = true;
-            st.startedAt = now;
-            st.peakRms = rms;
-            st.handledSilenceForTurn = false;
-            santaHasRespondedThisTurnRef.current = false;
-            cancelTimers();
-          } else if (rms > st.peakRms) {
-            st.peakRms = rms;
-          }
-          st.lastSoundAt = now;
-        } else if (
-          st.speaking &&
-          !st.handledSilenceForTurn &&
-          now - st.lastSoundAt > 380
-        ) {
-          const speechDuration = st.lastSoundAt - st.startedAt;
-          st.speaking = false;
-          st.handledSilenceForTurn = true;
+      if (isSpeechFrame) {
+        st.lastSoundAt = now;
+        st.streamActiveUntil = now + 900;
+        if (!st.speaking) {
+          st.speaking = true;
+          st.startedAt = now;
+          st.peakRms = rms;
+          st.handledSilenceForTurn = false;
+          santaHasRespondedThisTurnRef.current = false;
+          cancelTimers();
 
-          if (speechDuration > 350 && !santaHasRespondedThisTurnRef.current) {
-            const wasVeryQuiet = st.peakRms < 0.022;
-            cancelTimers();
-
-            // If child whispered and Live didn't trigger after 1.6s, ask Santa via Live to ask them to speak louder
-            if (wasVeryQuiet) {
-              waitingForResponseTimerRef.current = window.setTimeout(() => {
-                if (
-                  callSessionIdRef.current !== sessionId ||
-                  santaHasRespondedThisTurnRef.current ||
-                  playerRef.current?.isPlayingPcmOrIvr()
-                ) {
-                  return;
-                }
-                const t = Date.now();
-                if (
-                  t - lastLouderPromptAtRef.current > 12000 &&
-                  ws.readyState === WebSocket.OPEN
-                ) {
-                  lastLouderPromptAtRef.current = t;
-                  ws.send(JSON.stringify({ type: "softVoiceHint" }));
-                }
-              }, 1600);
+          // Flush pre-roll chunks so initial syllables are never clipped
+          if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 128 * 1024) {
+            for (const pre of st.preRoll) {
+              ws.send(pre);
             }
+          }
+          st.preRoll = [];
+        } else if (rms > st.peakRms) {
+          st.peakRms = rms;
+        }
+      }
 
-            // If network stalled for > 3.8s with zero response, ask child to move for better reception
-            networkStallTimerRef.current = window.setTimeout(() => {
+      const shouldStreamAudio = isSpeechFrame || now < st.streamActiveUntil;
+      if (ws.readyState === WebSocket.OPEN) {
+        if (shouldStreamAudio) {
+          const maxQueue = isSpeechFrame ? 256 * 1024 : 96 * 1024;
+          if (ws.bufferedAmount < maxQueue) {
+            ws.send(pcmBuffer);
+          }
+        } else {
+          // Maintain a 3-frame (~384ms) rolling pre-roll buffer without uploading idle silence
+          st.preRoll.push(pcmBuffer);
+          if (st.preRoll.length > 3) {
+            st.preRoll.shift();
+          }
+        }
+      }
+
+      if (
+        !isSantaTalking &&
+        phaseRef.current === "santa_live" &&
+        !isSpeechFrame &&
+        st.speaking &&
+        !st.handledSilenceForTurn &&
+        now - st.lastSoundAt > 480
+      ) {
+        const speechDuration = st.lastSoundAt - st.startedAt;
+        st.speaking = false;
+        st.handledSilenceForTurn = true;
+
+        if (speechDuration > 240 && !santaHasRespondedThisTurnRef.current) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "speechEnded" }));
+          }
+
+          const wasVeryQuiet = st.peakRms < 0.022;
+          cancelTimers();
+
+          // If child whispered and Live didn't trigger after 2.1s, ask Santa via Live to ask them to speak louder
+          if (wasVeryQuiet) {
+            waitingForResponseTimerRef.current = window.setTimeout(() => {
               if (
                 callSessionIdRef.current !== sessionId ||
                 santaHasRespondedThisTurnRef.current ||
@@ -517,14 +1094,33 @@ export function useSantaPhone() {
               }
               const t = Date.now();
               if (
-                t - lastNetworkPromptAtRef.current > 14000 &&
+                t - lastLouderPromptAtRef.current > 12000 &&
                 ws.readyState === WebSocket.OPEN
               ) {
-                lastNetworkPromptAtRef.current = t;
-                ws.send(JSON.stringify({ type: "networkHint" }));
+                lastLouderPromptAtRef.current = t;
+                ws.send(JSON.stringify({ type: "softVoiceHint" }));
               }
-            }, 3800);
+            }, 2100);
           }
+
+          // If network stalled for > 4.2s with zero response, ask child to move for better reception
+          networkStallTimerRef.current = window.setTimeout(() => {
+            if (
+              callSessionIdRef.current !== sessionId ||
+              santaHasRespondedThisTurnRef.current ||
+              playerRef.current?.isPlayingPcmOrIvr()
+            ) {
+              return;
+            }
+            const t = Date.now();
+            if (
+              t - lastNetworkPromptAtRef.current > 14000 &&
+              ws.readyState === WebSocket.OPEN
+            ) {
+              lastNetworkPromptAtRef.current = t;
+              ws.send(JSON.stringify({ type: "networkHint" }));
+            }
+          }, 4200);
         }
       }
     };
@@ -550,6 +1146,7 @@ export function useSantaPhone() {
           currentSantaTranscriptIdRef.current = null;
         } else if (msg.type === "inputTranscript" && msg.text) {
           currentSantaTranscriptIdRef.current = null;
+          currentChildTextRef.current += msg.text;
           currentChildTranscriptIdRef.current = appendTranscript(
             "child",
             "Vous",
@@ -560,7 +1157,9 @@ export function useSantaPhone() {
           santaHasRespondedThisTurnRef.current = true;
           cancelTimers();
           currentChildTranscriptIdRef.current = null;
-          const cleanText = msg.text.replace(/\([^)]*\)\s*/g, "");
+          const cleanText = msg.text
+            .replace(/\([^)]*\)\s*/g, "")
+            .replace(/Gué-?mass?e?/gi, "Guemas");
           if (cleanText) {
             currentSantaTranscriptIdRef.current = appendTranscript(
               "santa",
@@ -570,32 +1169,42 @@ export function useSantaPhone() {
             );
           }
         } else if (msg.type === "turnComplete") {
-          if (currentChildTranscriptIdRef.current) {
-            setTranscripts((prev) => {
-              const latest = prev.find(
-                (t) => t.id === currentChildTranscriptIdRef.current
+          const normalized = currentChildTextRef.current.trim().toLowerCase();
+          if (normalized) {
+            if (
+              normalized === lastChildUtteranceRef.current &&
+              ws.readyState === WebSocket.OPEN
+            ) {
+              ws.send(
+                JSON.stringify({
+                  type: "text",
+                  text: "[Note interne : l'enfant vient de répéter la même chose. Confirme brièvement que c'est bien noté et change de sujet vers un autre détail de Noël sans te répéter.]",
+                })
               );
-              if (latest) {
-                const normalized = latest.text.trim().toLowerCase();
-                if (
-                  normalized &&
-                  normalized === lastChildUtteranceRef.current &&
-                  ws.readyState === WebSocket.OPEN
-                ) {
-                  ws.send(
-                    JSON.stringify({
-                      type: "text",
-                      text: "[Note interne : l'enfant vient de répéter la même chose. Confirme brièvement que c'est bien noté et change de sujet vers un autre détail de Noël sans te répéter.]",
-                    })
-                  );
-                }
-                lastChildUtteranceRef.current = normalized;
-              }
-              return prev;
-            });
+            }
+            lastChildUtteranceRef.current = normalized;
           }
+          currentChildTextRef.current = "";
           currentSantaTranscriptIdRef.current = null;
           currentChildTranscriptIdRef.current = null;
+        } else if (msg.type === "callEnding") {
+          santaCallEnding = true;
+          cancelTimers();
+          clearIvrAndAutoHangUpTimers();
+          autoHangUpPollRef.current = window.setInterval(() => {
+            if (callSessionIdRef.current !== sessionId) {
+              clearIvrAndAutoHangUpTimers();
+              return;
+            }
+            if (!playerRef.current?.isPlayingPcmOrIvr()) {
+              clearIvrAndAutoHangUpTimers();
+              ivrIdleTimerRef.current = window.setTimeout(() => {
+                if (callSessionIdRef.current === sessionId) {
+                  hangUp();
+                }
+              }, 450);
+            }
+          }, 150);
         } else if (msg.type === "error") {
           setErrorMessage(
             msg.message ?? "Erreur de connexion avec le Père Noël."
@@ -618,9 +1227,65 @@ export function useSantaPhone() {
       if (phaseRef.current === "connecting_santa") {
         setErrorMessage("Impossible de joindre le Père Noël pour le moment.");
         setPhase("ivr_welcome");
+      } else if (phaseRef.current === "santa_live" && !santaCallEnding) {
+        if (document.visibilityState !== "visible") {
+          needsSantaReconnectRef.current = true;
+        } else if (!hasAutoReconnectedRef.current) {
+          hasAutoReconnectedRef.current = true;
+          void connectToSantaLive();
+        } else {
+          setErrorMessage(
+            "La ligne avec le Père Noël a été coupée. Appuyez sur * pour rappeler."
+          );
+        }
       }
     };
-  }, [appendTranscript, cancelTimers]);
+  }, [
+    acquireWakeLock,
+    appendTranscript,
+    cancelTimers,
+    clearIvrAndAutoHangUpTimers,
+    closeIvrStreamSocket,
+    hangUp,
+  ]);
+
+  // Keep Screen Wake Lock active and resume suspended AudioContexts when returning from screen sleep / app switch
+  useEffect(() => {
+    const handleWakeOrFocus = () => {
+      if (document.visibilityState !== "visible") return;
+      if (phaseRef.current === "idle" || phaseRef.current === "ended") return;
+
+      void acquireWakeLock();
+      void playerRef.current?.ensureResumed().catch(() => {});
+      if (inputCtxRef.current?.state === "suspended") {
+        void inputCtxRef.current.resume().catch(() => {});
+      }
+
+      if (
+        needsSantaReconnectRef.current &&
+        phaseRef.current === "santa_live"
+      ) {
+        needsSantaReconnectRef.current = false;
+        if (!hasAutoReconnectedRef.current) {
+          hasAutoReconnectedRef.current = true;
+          void connectToSantaLive();
+        } else {
+          setErrorMessage(
+            "La ligne a été mise en pause par l'écran de veille. Appuyez sur * pour reprendre."
+          );
+        }
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleWakeOrFocus);
+    window.addEventListener("focus", handleWakeOrFocus);
+    window.addEventListener("pageshow", handleWakeOrFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", handleWakeOrFocus);
+      window.removeEventListener("focus", handleWakeOrFocus);
+      window.removeEventListener("pageshow", handleWakeOrFocus);
+    };
+  }, [acquireWakeLock, connectToSantaLive]);
 
   const startCall = useCallback(async () => {
     if (phaseRef.current !== "idle" && phaseRef.current !== "ended") return;
@@ -630,6 +1295,7 @@ export function useSantaPhone() {
     }
 
     cleanupMediaAndSocket();
+    hasAutoReconnectedRef.current = false;
     callSessionIdRef.current += 1;
     const sessionId = callSessionIdRef.current;
 
@@ -643,48 +1309,96 @@ export function useSantaPhone() {
     setIsMuted(false);
     setIsKeypadOpen(true);
     setPhase("ringing");
+    phaseRef.current = "ringing";
 
     const player = new PhoneOutputPlayer(speakerRef.current);
     playerRef.current = player;
-    await player.ensureResumed();
+    void player.ensureResumed();
+    void acquireWakeLock();
+
+    void (async () => {
+      try {
+        const orientation = screen.orientation as
+          | (ScreenOrientation & { lock?: (mode: string) => Promise<void> })
+          | undefined;
+        await orientation?.lock?.("portrait");
+      } catch {
+        // Orientation lock only succeeds in fullscreen / installed PWA mode
+      }
+    })();
 
     stopRingRef.current = startRingtoneLoop(
       player.ctx,
       () => speakerRef.current
     );
 
-    const welcomePromise = fetchIvrAudio("welcome").catch((err: unknown) => ({
-      error:
-        err instanceof Error
-          ? err.message
-          : "Impossible de joindre l'Atelier du Père Noël.",
-    }));
+    const ringStartedAt = Date.now();
+    let answered = false;
 
-    ringTimeoutRef.current = window.setTimeout(async () => {
-      if (callSessionIdRef.current !== sessionId) return;
+    const transitionToAtelier = () => {
+      if (callSessionIdRef.current !== sessionId || answered) return;
+      answered = true;
+      if (ringTimeoutRef.current !== null) {
+        clearTimeout(ringTimeoutRef.current);
+        ringTimeoutRef.current = null;
+      }
       if (stopRingRef.current) {
         stopRingRef.current();
         stopRingRef.current = null;
       }
-
       setPhase("ivr_welcome");
+    };
+
+    // Keep ringing up to 5.5s on cold server boot so audio stays unlocked, then show loading status if still fetching
+    ringTimeoutRef.current = window.setTimeout(() => {
+      if (callSessionIdRef.current !== sessionId || answered) return;
+      transitionToAtelier();
       setIsLoadingIvr(true);
+    }, 5500);
 
-      const result = await welcomePromise;
-      if (callSessionIdRef.current !== sessionId) return;
-      setIsLoadingIvr(false);
-
-      if ("error" in result) {
-        setErrorMessage(result.error);
-        return;
-      }
-
-      if (result.transcript) {
-        appendTranscript("atelier", "Atelier du Père Noël", result.transcript);
-      }
-      await player.playWavBase64(result.audioBase64);
-    }, 3600);
-  }, [appendTranscript, cleanupMediaAndSocket, dialedNumber, fetchIvrAudio]);
+    void playIvrKind("welcome", {
+      speaker: "atelier",
+      label: "Atelier du Père Noël",
+      onBeforeAudio: async () => {
+        const remaining = Math.max(0, 2800 - (Date.now() - ringStartedAt));
+        if (remaining > 0) {
+          await new Promise((r) => setTimeout(r, remaining));
+        }
+        if (callSessionIdRef.current !== sessionId) {
+          throw new Error("cancelled");
+        }
+        transitionToAtelier();
+        setIsLoadingIvr(false);
+      },
+      onEnded: () => {
+        if (
+          callSessionIdRef.current !== sessionId ||
+          phaseRef.current !== "ivr_welcome"
+        ) {
+          return;
+        }
+        clearIvrAndAutoHangUpTimers();
+        ivrIdleTimerRef.current = window.setTimeout(() => {
+          void playNotUnderstood();
+        }, 4500);
+      },
+      onError: (message) => {
+        if (callSessionIdRef.current !== sessionId) return;
+        if (message !== "cancelled") {
+          transitionToAtelier();
+          setIsLoadingIvr(false);
+          setErrorMessage(message);
+        }
+      },
+    });
+  }, [
+    acquireWakeLock,
+    cleanupMediaAndSocket,
+    clearIvrAndAutoHangUpTimers,
+    dialedNumber,
+    playIvrKind,
+    playNotUnderstood,
+  ]);
 
   const pressDigit = useCallback(
     (digit: string) => {
@@ -699,7 +1413,20 @@ export function useSantaPhone() {
         return;
       }
 
-      if (currentPhase === "ivr_welcome" || currentPhase === "ivr_elf") {
+      if (currentPhase === "ivr_welcome") {
+        clearIvrAndAutoHangUpTimers();
+        if (digit === "*") {
+          void connectToSantaLive();
+        } else if (digit === "1" || digit === "2" || digit === "3") {
+          void playElfChoice(digit);
+        } else {
+          void playNotUnderstood();
+        }
+        return;
+      }
+
+      if (currentPhase === "ivr_elf") {
+        clearIvrAndAutoHangUpTimers();
         if (digit === "*") {
           void connectToSantaLive();
         } else if (digit === "1" || digit === "2" || digit === "3") {
@@ -707,7 +1434,12 @@ export function useSantaPhone() {
         }
       }
     },
-    [connectToSantaLive, playElfChoice]
+    [
+      clearIvrAndAutoHangUpTimers,
+      connectToSantaLive,
+      playElfChoice,
+      playNotUnderstood,
+    ]
   );
 
   const backspaceDigit = useCallback(() => {

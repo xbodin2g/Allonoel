@@ -30,17 +30,7 @@ if (!process.env.GEMINI_API_KEY) {
   console.warn("[Server] GEMINI_API_KEY is not set in environment.");
 }
 
-// Dedicated module-scope clients configured with v1beta for TTS & Live API.
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: "v1beta",
-  httpOptions: {
-    headers: {
-      "User-Agent": "aistudio-build",
-    },
-  },
-});
-
+// Dedicated module-scope client configured with v1beta for Gemini Live API.
 const liveAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   apiVersion: "v1beta",
@@ -71,10 +61,17 @@ Mémoire absolue et Zéro répétition :
 - S'il y a un grésillement ou un problème de réseau, demande avec douceur de changer un petit peu de place (par exemple près d'une fenêtre) pour que le réseau du Pôle Nord passe mieux.
 - Garde tes réponses vivantes et concises (1 à 3 phrases par tour) pour une vraie conversation fluide.
 - Ne prononce et n'écris JAMAIS d'indications scéniques entre parenthèses.
+- RÈGLE STRICTE SUR LE PRÉNOM : « assurances Guemas » est uniquement le nom du cabinet d'assurances qui appelle, ce n'est JAMAIS le prénom ni le nom de la personne au bout du fil. N'appelle JAMAIS l'appelant « Guemas » ni « Monsieur Guemas ». Attends toujours d'entendre le vrai prénom donné par l'appelant (ou redemande-le gentiment si tu ne l'as pas entendu) et utilise uniquement ce vrai prénom.
 
-Fil conducteur bienveillant (une seule question à la fois) :
-1. Son prénom, 2. Son âge, 3. S'il a été bien sage cette année, 4. Ses vœux et cadeaux de Noël.
-Si l'enfant dévie du sujet, réponds-lui avec tendresse puis ramène toujours doucement la discussion vers Noël.`;
+Fil conducteur bienveillant (une seule étape à la fois, dans l'ordre) :
+1. Son vrai prénom,
+2. Son âge,
+3. S'il a été bien sage cette année,
+4. Ses souhaits et cadeaux de Noël,
+5. JUSTE APRÈS sa réponse sur ses cadeaux (et après avoir chaleureusement réagi à son souhait de cadeau), propose-lui toujours une petite histoire de Noël avant de raccrocher : « Veux-tu que je te raconte une courte histoire de Noël avant de repartir avec mes rennes ? ». Attends sa réponse.
+6. Si l'appelant dit NON (qu'il ne veut pas d'histoire) : souhaite-lui chaleureusement un joyeux Noël et dis clairement « Au revoir ! » sans raconter d'histoire.
+7. Si l'appelant dit OUI (qu'il veut une histoire) : raconte-lui en une seule prise une courte histoire de Noël magique (3 à 4 phrases courtes et féériques), puis à la toute fin de l'histoire souhaite-lui joyeux Noël et dis clairement « Au revoir ! ».
+Ne dis JAMAIS « au revoir » avant l'étape 6 ou 7. Si l'enfant dévie du sujet, réponds-lui avec tendresse puis reviens doucement à l'étape en cours.`;
 
 const ELF_INTERRUPT_SCENES: string[] = [
   "Le lutin Pippin te crie depuis l'autre bout de l'atelier pour savoir où poser le grand train rouge de Lucas. Réponds-lui fort en tournant la tête loin du téléphone (« Sur le traîneau tout à droite, Pippin ! »), puis reviens près du téléphone.",
@@ -115,7 +112,13 @@ function shuffleArray<T>(items: T[], avoidFirst?: T): T[] {
   return arr;
 }
 
-type IvrKind = "welcome" | "elf_1" | "elf_2" | "elf_3";
+type IvrKind =
+  | "welcome"
+  | "elf_1"
+  | "elf_2"
+  | "elf_3"
+  | "not_understood"
+  | "goodbye";
 
 const IVR_CONFIG: Record<
   IvrKind,
@@ -145,9 +148,37 @@ const IVR_CONFIG: Record<
       "Voix française joyeuse, chantante, rythmée et festive, comme une chorale enchantée de lutins de Noël.",
     text: "Youpi, chantons ensemble ! Les lutins accordent leurs petits grelots... C'est parti ! Vive le vent, vive le vent, vive le vent d'hiver, qui s'en va sifflant, soufflant dans les grands sapins verts ! Oh ! Vive le temps, vive le temps, vive le temps d'hiver, boule de neige et jour de l'an, et joyeux Noël sur terre ! Bravo ! Appuie sur la touche étoile dès que tu veux parler au Père Noël.",
   },
+  not_understood: {
+    voice: "Sulafat",
+    style:
+      "Voix française douce, patiente, chaleureuse et rassurante, comme une hôtesse enchantée de l'atelier du Père Noël.",
+    text: "Je n'ai pas compris votre choix. Pour parler directement au Père Noël, appuyez sur la touche étoile. Sinon, tapez 1 pour écouter les bêtises des lutins, tapez 2 pour nos vœux de Noël, ou tapez 3 pour chanter une chanson féérique.",
+  },
+  goodbye: {
+    voice: "Sulafat",
+    style:
+      "Voix française douce, chaleureuse et souriante, pour dire au revoir et souhaiter un joyeux Noël avant de raccrocher.",
+    text: "Merci d'avoir appelé l'Atelier du Père Noël ! Tous les lutins vous souhaitent un merveilleux Noël rempli de magie. Au revoir et à très bientôt !",
+  },
 };
 
+interface IvrStreamEvent {
+  type: "pcm" | "done" | "error";
+  data?: string;
+  message?: string;
+}
+
+interface ActiveIvrStream {
+  chunks: string[];
+  rawBuffers: Buffer[];
+  done: boolean;
+  error?: string;
+  listeners: Set<(ev: IvrStreamEvent) => void>;
+}
+
 const ivrMemoryCache = new Map<string, string>();
+const inFlightIvrStreams = new Map<string, ActiveIvrStream>();
+const inFlightIvrPromises = new Map<string, Promise<string>>();
 
 function wrapPcm24kAsWav(pcmBuffers: Buffer[]): string {
   const pcmData = Buffer.concat(pcmBuffers);
@@ -175,42 +206,72 @@ function wrapPcm24kAsWav(pcmBuffers: Buffer[]): string {
   return Buffer.concat([header, pcmData]).toString("base64");
 }
 
-async function generateLiveOneShotWav(
-  text: string,
-  voice: string,
-  style: string
-): Promise<string> {
+function getCachedIvrWav(kind: IvrKind): string | null {
+  const key = `ivr_v3_${kind}`;
+  const memCached = ivrMemoryCache.get(key);
+  if (memCached) return memCached;
+
+  const diskPath = path.join(CACHE_DIR, `${key}.b64`);
+  try {
+    if (fs.existsSync(diskPath)) {
+      const data = fs.readFileSync(diskPath, "utf8");
+      if (data && data.length > 100) {
+        ivrMemoryCache.set(key, data);
+        return data;
+      }
+    }
+  } catch {
+    // ignore disk read issues
+  }
+  return null;
+}
+
+function runLiveIvrAttempt(
+  cfg: { text: string; voice: string; style: string },
+  onChunk: (b64: string, buf: Buffer) => void
+): Promise<void> {
   return new Promise((resolve, reject) => {
-    const pcmChunks: Buffer[] = [];
     let settled = false;
+    let receivedAnyChunk = false;
     let sessionRef: Awaited<ReturnType<typeof liveAi.live.connect>> | null =
       null;
+    let firstChunkWatchdog: ReturnType<typeof setTimeout> | null = null;
 
     const finish = (err?: unknown) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      if (firstChunkWatchdog) {
+        clearTimeout(firstChunkWatchdog);
+        firstChunkWatchdog = null;
+      }
       try {
         sessionRef?.close();
       } catch {
         // ignore
       }
       if (err) {
-        reject(err);
-      } else if (pcmChunks.length === 0) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+      } else if (!receivedAnyChunk) {
         reject(new Error("Aucune donnée audio reçue de Gemini Live."));
       } else {
-        resolve(wrapPcm24kAsWav(pcmChunks));
+        resolve();
       }
     };
 
+    firstChunkWatchdog = setTimeout(() => {
+      if (!receivedAnyChunk) {
+        finish(new Error("Délai dépassé avant le début de la voix."));
+      }
+    }, 8500);
+
     const timeout = setTimeout(() => {
-      if (pcmChunks.length > 0) {
+      if (receivedAnyChunk) {
         finish();
       } else {
         finish(new Error("Délai dépassé lors de la génération vocale."));
       }
-    }, 12000);
+    }, 40000);
 
     liveAi.live
       .connect({
@@ -219,15 +280,23 @@ async function generateLiveOneShotWav(
           responseModalities: [Modality.AUDIO],
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           speechConfig: {
-            voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } },
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: cfg.voice } },
           },
-          systemInstruction: `Lis uniquement et mot pour mot le message français suivant avec l'intonation demandée (${style}), sans rien ajouter avant ni après.`,
+          systemInstruction: `Lis uniquement et mot pour mot le message français suivant avec l'intonation demandée (${styleSafe(cfg.style)}), sans rien ajouter avant ni après.`,
         },
         callbacks: {
           onmessage: (message: LiveServerMessage) => {
             for (const part of message.serverContent?.modelTurn?.parts ?? []) {
               if (part.inlineData?.data) {
-                pcmChunks.push(Buffer.from(part.inlineData.data, "base64"));
+                if (!receivedAnyChunk) {
+                  receivedAnyChunk = true;
+                  if (firstChunkWatchdog) {
+                    clearTimeout(firstChunkWatchdog);
+                    firstChunkWatchdog = null;
+                  }
+                }
+                const buf = Buffer.from(part.inlineData.data, "base64");
+                onChunk(part.inlineData.data, buf);
               }
             }
             if (message.serverContent?.turnComplete) {
@@ -237,75 +306,136 @@ async function generateLiveOneShotWav(
           onerror: (err: unknown) => {
             finish(err);
           },
+          onclose: () => {
+            if (receivedAnyChunk) {
+              finish();
+            } else {
+              finish(new Error("Connexion vocale fermée avant réponse."));
+            }
+          },
         },
       })
       .then((session) => {
+        if (settled) {
+          try {
+            session.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
         sessionRef = session;
         session.sendRealtimeInput({
-          text: `Lis exactement ceci en français : "${text}"`,
+          text: `Lis exactement ceci en français : "${cfg.text}"`,
         });
       })
       .catch(finish);
   });
 }
 
-async function generateIvrWav(kind: IvrKind): Promise<string> {
-  const key = `ivr_v2_${kind}`;
-  const memCached = ivrMemoryCache.get(key);
-  if (memCached) return memCached;
+function styleSafe(style: string): string {
+  return style.replace(/[\r\n]+/g, " ").trim();
+}
 
-  const diskPath = path.join(CACHE_DIR, `${key}.b64`);
-  try {
-    if (fs.existsSync(diskPath)) {
-      const data = fs.readFileSync(diskPath, "utf8");
-      if (data) {
-        ivrMemoryCache.set(key, data);
-        return data;
-      }
-    }
-  } catch {
-    // ignore disk read issues
-  }
+function startOrJoinIvrStream(kind: IvrKind): ActiveIvrStream {
+  const key = `ivr_v3_${kind}`;
+  const existing = inFlightIvrStreams.get(key);
+  if (existing) return existing;
+
+  const stream: ActiveIvrStream = {
+    chunks: [],
+    rawBuffers: [],
+    done: false,
+    listeners: new Set(),
+  };
+  inFlightIvrStreams.set(key, stream);
 
   const cfg = IVR_CONFIG[kind];
-  let data: string | undefined;
+  const diskPath = path.join(CACHE_DIR, `${key}.b64`);
 
-  try {
-    const interaction = await audioAi.interactions.create({
-      model: "gemini-3.8-flash-lite-tts",
-      input: [
-        {
-          type: "text",
-          text: cfg.text,
-          annotations: [{ type: "speech_metadata", style: cfg.style }],
-        },
-      ],
-      response_format: { type: "audio" },
-      generation_config: {
-        speech_config: [{ language: "fr-FR", voice: cfg.voice }],
-      },
-      store: false,
-    });
-    data = interaction.output_audio?.data;
-  } catch (ttsErr) {
-    console.warn(
-      `[/api/ivr-audio] TTS fallback to gemini-4-live for ${kind}:`,
-      ttsErr instanceof Error ? ttsErr.message : ttsErr
-    );
-    data = await generateLiveOneShotWav(cfg.text, cfg.voice, cfg.style);
-  }
+  const wavPromise = (async () => {
+    let lastErr: Error | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      // Only retry if no audio chunk was sent to listeners yet
+      const beforeChunkCount = stream.chunks.length;
+      try {
+        await runLiveIvrAttempt(cfg, (b64, buf) => {
+          stream.chunks.push(b64);
+          stream.rawBuffers.push(buf);
+          for (const listener of stream.listeners) {
+            listener({ type: "pcm", data: b64 });
+          }
+        });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        if (stream.chunks.length > beforeChunkCount) {
+          // Partial audio already streamed cleanly; keep what we got
+          lastErr = null;
+          break;
+        }
+        console.warn(
+          `[IVR ${kind}] Attempt ${attempt + 1} failed:`,
+          lastErr.message
+        );
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+        }
+      }
+    }
 
-  if (!data) {
-    throw new Error("Aucune donnée audio générée pour le message vocal.");
-  }
+    if (lastErr || stream.rawBuffers.length === 0) {
+      const msg =
+        lastErr?.message || "Impossible de générer la voix de l'Atelier.";
+      stream.done = true;
+      stream.error = msg;
+      for (const listener of stream.listeners) {
+        listener({ type: "error", message: msg });
+      }
+      inFlightIvrStreams.delete(key);
+      throw new Error(msg);
+    }
 
-  ivrMemoryCache.set(key, data);
-  try {
-    fs.writeFileSync(diskPath, data, "utf8");
-  } catch {
-    // ignore disk write issues
+    const wavBase64 = wrapPcm24kAsWav(stream.rawBuffers);
+    ivrMemoryCache.set(key, wavBase64);
+    try {
+      fs.writeFileSync(diskPath, wavBase64, "utf8");
+    } catch {
+      // ignore disk write issues
+    }
+    stream.done = true;
+    for (const listener of stream.listeners) {
+      listener({ type: "done" });
+    }
+    inFlightIvrStreams.delete(key);
+    return wavBase64;
+  })();
+
+  inFlightIvrPromises.set(
+    key,
+    wavPromise.finally(() => {
+      inFlightIvrPromises.delete(key);
+    })
+  );
+
+  return stream;
+}
+
+async function generateIvrWav(kind: IvrKind): Promise<string> {
+  const cached = getCachedIvrWav(kind);
+  if (cached) return cached;
+
+  const key = `ivr_v3_${kind}`;
+  const existingPromise = inFlightIvrPromises.get(key);
+  if (existingPromise) return existingPromise;
+
+  startOrJoinIvrStream(kind);
+  const created = inFlightIvrPromises.get(key);
+  if (!created) {
+    throw new Error("Impossible d'initialiser la génération vocale.");
   }
-  return data;
+  return created;
 }
 
 async function startServer() {
@@ -347,7 +477,90 @@ async function startServer() {
   });
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: "/ws/santa-live" });
+  const wss = new WebSocketServer({ noServer: true });
+  const ivrWss = new WebSocketServer({ noServer: true });
+
+  server.on("upgrade", (request, socket, head) => {
+    const reqUrl = new URL(request.url ?? "/", "http://localhost");
+    if (reqUrl.pathname.endsWith("/ws/santa-live")) {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit("connection", ws, request);
+      });
+    } else if (reqUrl.pathname.endsWith("/ws/ivr-stream")) {
+      ivrWss.handleUpgrade(request, socket, head, (ws) => {
+        ivrWss.emit("connection", ws, request);
+      });
+    }
+  });
+
+  ivrWss.on("connection", (clientWs: WebSocket, request: http.IncomingMessage) => {
+    const safeIvrSend = (payload: unknown) => {
+      if (clientWs.readyState !== WebSocket.OPEN) return;
+      try {
+        clientWs.send(JSON.stringify(payload));
+      } catch {
+        // ignore socket send errors when client disconnects
+      }
+    };
+
+    const reqUrl = new URL(request.url ?? "/", "http://localhost");
+    const kind = reqUrl.searchParams.get("kind") as IvrKind | null;
+    if (!kind || !(kind in IVR_CONFIG)) {
+      safeIvrSend({ type: "error", message: "Type de message vocal invalide." });
+      clientWs.close();
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      safeIvrSend({
+        type: "error",
+        message:
+          "Clé API Gemini manquante dans les secrets du projet (GEMINI_API_KEY).",
+      });
+      clientWs.close();
+      return;
+    }
+
+    safeIvrSend({ type: "transcript", text: IVR_CONFIG[kind].text });
+
+    const cachedWav = getCachedIvrWav(kind);
+    if (cachedWav) {
+      safeIvrSend({ type: "wav", audioBase64: cachedWav });
+      clientWs.close();
+      return;
+    }
+
+    const stream = startOrJoinIvrStream(kind);
+    for (const chunkB64 of stream.chunks) {
+      safeIvrSend({ type: "pcm", data: chunkB64 });
+    }
+
+    if (stream.done) {
+      safeIvrSend(
+        stream.error
+          ? { type: "error", message: stream.error }
+          : { type: "done" }
+      );
+      clientWs.close();
+      return;
+    }
+
+    const listener = (ev: IvrStreamEvent) => {
+      safeIvrSend(ev);
+      if (ev.type === "done" || ev.type === "error") {
+        stream.listeners.delete(listener);
+        try {
+          clientWs.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    stream.listeners.add(listener);
+    clientWs.on("close", () => {
+      stream.listeners.delete(listener);
+    });
+  });
 
   wss.on("connection", async (clientWs: WebSocket) => {
     if (!process.env.GEMINI_API_KEY) {
@@ -376,6 +589,26 @@ async function startServer() {
 
     let santaTurnCount = 0;
     let contextHasAside = false;
+    let turnInputText = "";
+    let turnOutputText = "";
+    let giftDiscussed = false;
+    let storyOffered = false;
+
+    const SILENCE_128MS_B64 = Buffer.alloc(4096).toString("base64");
+    let awaitingTurnResponse = false;
+    let silencePadDelayTimer: ReturnType<typeof setTimeout> | null = null;
+    let silencePadInterval: ReturnType<typeof setInterval> | null = null;
+
+    const clearSilencePadding = () => {
+      if (silencePadDelayTimer) {
+        clearTimeout(silencePadDelayTimer);
+        silencePadDelayTimer = null;
+      }
+      if (silencePadInterval) {
+        clearInterval(silencePadInterval);
+        silencePadInterval = null;
+      }
+    };
 
     const drawNext = (
       source: string[],
@@ -397,7 +630,27 @@ async function startServer() {
     const updateContextForNextTurn = (turnNum: number) => {
       if (!liveSession || isClosed) return;
 
-      // Schedule unique distant-elf interruption on turns 1, 3, 6, 8, 11... (so child's 1st reply triggers turn 2 interruption!)
+      // Once the story is offered, keep focus on story + farewell with no elf interruptions
+      if (storyOffered) {
+        if (contextHasAside) {
+          contextHasAside = false;
+          liveSession.sendContextUpdate({
+            systemInstruction: SANTA_SYSTEM_INSTRUCTION,
+          });
+        }
+        return;
+      }
+
+      // If gift was discussed (or >=5 turns) and story hasn't been offered yet, ensure next turn proposes it
+      if ((giftDiscussed || turnNum >= 5) && !storyOffered) {
+        contextHasAside = true;
+        liveSession.sendContextUpdate({
+          systemInstruction: `${SANTA_SYSTEM_INSTRUCTION}\n\n[CONSIGNE POUR TA PROCHAINE RÉPONSE UNIQUEMENT : Réagis chaleureusement à ce que vient de dire l'enfant sur son cadeau, puis propose-lui immédiatement une courte histoire de Noël : « Veux-tu que je te raconte une petite histoire de Noël avant de reprendre mon traîneau ? ».]`,
+        });
+        return;
+      }
+
+      // Schedule unique distant-elf interruption on turns 1, 3, 6...
       const shouldInterruptNextTurn =
         turnNum === 1 || turnNum === 3 || (turnNum > 3 && turnNum % 3 === 0);
 
@@ -430,7 +683,7 @@ async function startServer() {
             automaticActivityDetection: {
               startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
               endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
-              prefixPaddingMs: 120,
+              prefixPaddingMs: 200,
               silenceDurationMs: 420,
             },
           },
@@ -456,6 +709,7 @@ async function startServer() {
             }
 
             if (content.inputTranscription?.text) {
+              turnInputText += content.inputTranscription.text;
               sendSafe({
                 type: "inputTranscript",
                 text: content.inputTranscription.text,
@@ -463,6 +717,9 @@ async function startServer() {
             }
 
             if (content.outputTranscription?.text) {
+              awaitingTurnResponse = false;
+              clearSilencePadding();
+              turnOutputText += content.outputTranscription.text;
               sendSafe({
                 type: "outputTranscript",
                 text: content.outputTranscription.text,
@@ -471,6 +728,8 @@ async function startServer() {
 
             for (const part of content.modelTurn?.parts ?? []) {
               if (part.inlineData?.data) {
+                awaitingTurnResponse = false;
+                clearSilencePadding();
                 sendSafe({
                   type: "audio",
                   data: part.inlineData.data,
@@ -480,8 +739,37 @@ async function startServer() {
 
             if (content.turnComplete) {
               santaTurnCount += 1;
-              updateContextForNextTurn(santaTurnCount);
-              sendSafe({ type: "turnComplete" });
+
+              const wasStoryAlreadyOffered = storyOffered;
+              if (
+                santaTurnCount >= 4 &&
+                !giftDiscussed &&
+                /\b(cadeau|cadeaux|souhait|voudrais|aimerai|vélo|train|poupée|lego|jeu|jouet|peluche|livre|console|voiture|liste|sapin)\b/i.test(
+                  `${turnInputText} ${turnOutputText}`
+                )
+              ) {
+                giftDiscussed = true;
+              }
+
+              if (!storyOffered && /\bhistoire\b/i.test(turnOutputText)) {
+                storyOffered = true;
+              }
+
+              const isFarewell =
+                /\bau[- ]?revoir\b/i.test(turnOutputText) ||
+                (wasStoryAlreadyOffered &&
+                  /\bà bientôt\b/i.test(turnOutputText));
+
+              turnInputText = "";
+              turnOutputText = "";
+
+              if (wasStoryAlreadyOffered && isFarewell) {
+                sendSafe({ type: "turnComplete" });
+                sendSafe({ type: "callEnding" });
+              } else {
+                updateContextForNextTurn(santaTurnCount);
+                sendSafe({ type: "turnComplete" });
+              }
             }
           },
           onerror: (err: unknown) => {
@@ -498,7 +786,7 @@ async function startServer() {
 
       // Trigger Santa's warm opening greeting as soon as the call connects.
       liveSession.sendRealtimeInput({
-        text: "Le téléphone vient de décrocher. Parle avec ta voix grave, ronde et posée de vieux grand-père conteur, fais un rire de poitrine chaleureux (« Oh oh oh... Allô ? ») en français, accueille tendrement l'enfant depuis ton chalet du Pôle Nord et demande-lui comment il s'appelle.",
+        text: "Le téléphone vient de décrocher. Parle avec ta voix grave, ronde et posée de vieux grand-père conteur. Commence par un rire de poitrine chaleureux (« Oh oh oh... Allô, bonjour ! ») en français, puis dis juste après avoir dit bonjour : « Je vois que tu appelles des assurances Guemas ! J'ai bien connu Monsieur Guemas, je lui ai déjà livré plein de cadeaux ! » (TRÈS IMPORTANT : prononce bien le S final de « Guemas » comme « Gué-mass » à chaque fois, jamais « Guéma »). Attention : l'appelant n'est PAS Monsieur Guemas. Souhaite-lui la bienvenue depuis ton chalet du Pôle Nord et demande-lui comment il s'appelle.",
       });
     } catch (err: unknown) {
       const message =
@@ -511,22 +799,67 @@ async function startServer() {
       return;
     }
 
-    clientWs.on("message", (rawData) => {
+    clientWs.on("message", (rawData, isBinary) => {
       if (!liveSession || isClosed) return;
       try {
+        if (isBinary) {
+          clearSilencePadding();
+          awaitingTurnResponse = false;
+          const buf = Buffer.isBuffer(rawData)
+            ? rawData
+            : Buffer.from(rawData as ArrayBuffer);
+          if (buf.byteLength > 0) {
+            liveSession.sendRealtimeInput({
+              audio: {
+                data: buf.toString("base64"),
+                mimeType: "audio/pcm;rate=16000",
+              },
+            });
+          }
+          return;
+        }
+
         const msg = JSON.parse(rawData.toString()) as {
           type?: string;
           data?: string;
           text?: string;
         };
         if (msg.type === "audio" && msg.data) {
+          clearSilencePadding();
+          awaitingTurnResponse = false;
           liveSession.sendRealtimeInput({
             audio: {
               data: msg.data,
               mimeType: "audio/pcm;rate=16000",
             },
           });
+        } else if (msg.type === "speechEnded") {
+          clearSilencePadding();
+          awaitingTurnResponse = true;
+          silencePadDelayTimer = setTimeout(() => {
+            if (!liveSession || isClosed || !awaitingTurnResponse) return;
+            let sentCount = 0;
+            silencePadInterval = setInterval(() => {
+              if (
+                !liveSession ||
+                isClosed ||
+                !awaitingTurnResponse ||
+                sentCount >= 5
+              ) {
+                clearSilencePadding();
+                return;
+              }
+              sentCount += 1;
+              liveSession.sendRealtimeInput({
+                audio: {
+                  data: SILENCE_128MS_B64,
+                  mimeType: "audio/pcm;rate=16000",
+                },
+              });
+            }, 128);
+          }, 420);
         } else if (msg.type === "softVoiceHint") {
+          clearSilencePadding();
           const drawn = drawNext(SOFT_VOICE_HINTS, softDeck, lastSoftHint);
           softDeck = drawn.nextDeck;
           lastSoftHint = drawn.nextLast;
@@ -534,6 +867,7 @@ async function startServer() {
             text: `[Indication système : ${drawn.item}]`,
           });
         } else if (msg.type === "networkHint") {
+          clearSilencePadding();
           const drawn = drawNext(NETWORK_HINTS, netDeck, lastNetHint);
           netDeck = drawn.nextDeck;
           lastNetHint = drawn.nextLast;
@@ -541,6 +875,7 @@ async function startServer() {
             text: `[Indication système : ${drawn.item}]`,
           });
         } else if (msg.type === "text" && msg.text) {
+          clearSilencePadding();
           liveSession.sendRealtimeInput({
             text: msg.text,
           });
@@ -552,6 +887,7 @@ async function startServer() {
 
     clientWs.on("close", () => {
       isClosed = true;
+      clearSilencePadding();
       if (liveSession) {
         try {
           liveSession.close();
@@ -583,6 +919,28 @@ async function startServer() {
 
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`[Allô Père Noël] Serveur prêt sur http://localhost:${PORT}`);
+    if (process.env.GEMINI_API_KEY) {
+      void (async () => {
+        const prewarmOrder: IvrKind[] = [
+          "welcome",
+          "not_understood",
+          "goodbye",
+          "elf_1",
+          "elf_2",
+          "elf_3",
+        ];
+        for (const kind of prewarmOrder) {
+          try {
+            await generateIvrWav(kind);
+          } catch (err) {
+            console.warn(
+              `[Prewarm ${kind}] skipped:`,
+              err instanceof Error ? err.message : err
+            );
+          }
+        }
+      })();
+    }
   });
 }
 

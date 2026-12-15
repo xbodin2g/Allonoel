@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Maximize2, Minimize2, Phone, PhoneOff } from "lucide-react";
+import { Maximize2, Minimize2, Phone, PhoneOff, Smartphone } from "lucide-react";
 import { CallScreen } from "@/src/components/CallScreen";
 import { OfflineIndicator } from "@/src/components/OfflineIndicator";
 import { PhoneKeypad } from "@/src/components/PhoneKeypad";
@@ -65,8 +65,24 @@ export default function App() {
       } catch {
         // Fallback: theater full-viewport mode remains active even inside sandboxed iframes
       }
+      try {
+        const orientation = screen.orientation as
+          | (ScreenOrientation & { lock?: (mode: string) => Promise<void> })
+          | undefined;
+        await orientation?.lock?.("portrait");
+      } catch {
+        // Not all browsers permit programmatic orientation locking
+      }
     } else {
       setIsFullscreen(false);
+      try {
+        const orientation = screen.orientation as
+          | (ScreenOrientation & { unlock?: () => void })
+          | undefined;
+        orientation?.unlock?.();
+      } catch {
+        // ignore
+      }
       try {
         if (document.fullscreenElement && document.exitFullscreen) {
           await document.exitFullscreen();
@@ -266,6 +282,23 @@ export default function App() {
       )}
 
       <OfflineIndicator />
+
+      {/* Mobile Portrait Orientation Lock Prompt */}
+      <div
+        role="alert"
+        className="portrait-lock-overlay fixed inset-0 z-[100] bg-[#0B1114]/98 backdrop-blur-md flex-col items-center justify-center p-6 text-center gap-4"
+      >
+        <div className="w-14 h-14 rounded-2xl border border-[#D4A348]/40 bg-[#141D22] flex items-center justify-center">
+          <Smartphone className="w-7 h-7 text-[#D4A348]" />
+        </div>
+        <h2 className="font-display text-xl font-semibold text-white">
+          Mode portrait requis
+        </h2>
+        <p className="text-sm text-[#A8B4BA] max-w-xs">
+          Tenez votre téléphone à la verticale pour utiliser le combiné Allô Père
+          Noël comme un vrai téléphone.
+        </p>
+      </div>
     </div>
   );
 }

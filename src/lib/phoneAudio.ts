@@ -90,13 +90,42 @@ export function startRingtoneLoop(
 ): () => void {
   let stopped = false;
   let timer: number | null = null;
-  const activeNodes: AudioNode[] = [];
+  let currentNodes: {
+    osc1: OscillatorNode;
+    osc2: OscillatorNode;
+    gain: GainNode;
+  } | null = null;
+
+  const stopCurrentNodes = () => {
+    if (!currentNodes) return;
+    const { osc1, osc2, gain } = currentNodes;
+    currentNodes = null;
+    try {
+      osc1.stop();
+    } catch {
+      // ignore
+    }
+    try {
+      osc2.stop();
+    } catch {
+      // ignore
+    }
+    try {
+      osc1.disconnect();
+      osc2.disconnect();
+      gain.disconnect();
+    } catch {
+      // ignore
+    }
+  };
 
   const playOneRing = () => {
     if (stopped) return;
     if (ctx.state === "suspended") {
       void ctx.resume();
     }
+    stopCurrentNodes();
+
     const now = ctx.currentTime;
     const volume = isSpeaker() ? 0.11 : 0.055;
 
@@ -121,7 +150,7 @@ export function startRingtoneLoop(
     osc1.stop(now + 0.95);
     osc2.stop(now + 0.95);
 
-    activeNodes.push(osc1, osc2, gain);
+    currentNodes = { osc1, osc2, gain };
     timer = window.setTimeout(playOneRing, 1850);
   };
 
@@ -131,14 +160,9 @@ export function startRingtoneLoop(
     stopped = true;
     if (timer !== null) {
       clearTimeout(timer);
+      timer = null;
     }
-    activeNodes.forEach((n) => {
-      try {
-        n.disconnect();
-      } catch {
-        // ignore
-      }
-    });
+    stopCurrentNodes();
   };
 }
 
@@ -217,10 +241,10 @@ export function startJingleBellsBackdrop(
   };
 }
 
-export function encodeFloat32ToPcm16Base64(
+export function encodeFloat32ToPcm16Buffer(
   input: Float32Array,
   inputSampleRate: number
-): string {
+): ArrayBuffer {
   const targetRate = 16000;
   let samples: Float32Array;
 
@@ -246,7 +270,14 @@ export function encodeFloat32ToPcm16Base64(
     const clamped = Math.max(-1, Math.min(1, samples[i]));
     view.setInt16(i * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
   }
+  return buffer;
+}
 
+export function encodeFloat32ToPcm16Base64(
+  input: Float32Array,
+  inputSampleRate: number
+): string {
+  const buffer = encodeFloat32ToPcm16Buffer(input, inputSampleRate);
   const bytes = new Uint8Array(buffer);
   let binary = "";
   const chunkSize = 0x8000;
@@ -283,7 +314,13 @@ export class PhoneOutputPlayer {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext })
         .webkitAudioContext;
-    this.ctx = new AudioCtx({ sampleRate: 24000 });
+    let ctx: AudioContext;
+    try {
+      ctx = new AudioCtx({ sampleRate: 24000 });
+    } catch {
+      ctx = new AudioCtx();
+    }
+    this.ctx = ctx;
     this.masterGain = this.ctx.createGain();
     this.masterGain.gain.value = speakerOn ? 1.0 : 0.35;
 
@@ -383,6 +420,18 @@ export class PhoneOutputPlayer {
     };
   }
 
+  public startMusicBackdrop() {
+    this.stopMusicBackdrop();
+    this.stopMusicBox = startJingleBellsBackdrop(this.ctx, this.masterGain);
+  }
+
+  public stopMusicBackdrop() {
+    if (this.stopMusicBox) {
+      this.stopMusicBox();
+      this.stopMusicBox = null;
+    }
+  }
+
   public clearPcmQueue() {
     this.activeSources.forEach((src) => {
       try {
@@ -394,6 +443,7 @@ export class PhoneOutputPlayer {
     });
     this.activeSources.clear();
     this.nextStartTime = 0;
+    this.stopMusicBackdrop();
   }
 
   public async playWavBase64(
@@ -419,7 +469,7 @@ export class PhoneOutputPlayer {
     source.connect(options?.santaTone ? this.santaLowShelf : this.masterGain);
 
     if (options?.withSongBackdrop) {
-      this.stopMusicBox = startJingleBellsBackdrop(this.ctx, this.masterGain);
+      this.startMusicBackdrop();
     }
 
     this.ivrSource = source;
@@ -427,10 +477,7 @@ export class PhoneOutputPlayer {
       if (this.ivrSource === source) {
         this.ivrSource = null;
       }
-      if (this.stopMusicBox) {
-        this.stopMusicBox();
-        this.stopMusicBox = null;
-      }
+      this.stopMusicBackdrop();
       options?.onEnded?.();
     };
     source.start(0);
@@ -447,10 +494,7 @@ export class PhoneOutputPlayer {
       }
       this.ivrSource = null;
     }
-    if (this.stopMusicBox) {
-      this.stopMusicBox();
-      this.stopMusicBox = null;
-    }
+    this.stopMusicBackdrop();
   }
 
   public close() {

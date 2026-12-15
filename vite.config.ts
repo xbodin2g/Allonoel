@@ -12,7 +12,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: "autoUpdate",
+        registerType: "prompt",
         manifest: {
           id: "./",
           name: "Allô Père Noël",
@@ -20,6 +20,7 @@ export default defineConfig(() => {
           description:
             "Téléphone interactif du Pôle Nord pour discuter en direct avec le Père Noël et ses lutins.",
           lang: "fr",
+          orientation: "portrait",
           theme_color: "#0B1114",
           background_color: "#0B1114",
           display: "standalone",
@@ -80,8 +81,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: "module",
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so relative URLs like
