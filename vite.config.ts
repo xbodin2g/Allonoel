@@ -13,19 +13,13 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: "autoUpdate",
-        includeAssets: [
-          "icon.svg",
-          "apple-touch-icon.png",
-          "pwa-192x192.png",
-          "pwa-512x512.png",
-          "pwa-maskable-512x512.png",
-        ],
         manifest: {
           id: "./",
           name: "Allô Père Noël",
           short_name: "Père Noël",
           description:
             "Téléphone interactif du Pôle Nord pour discuter en direct avec le Père Noël et ses lutins.",
+          lang: "fr",
           theme_color: "#0B1114",
           background_color: "#0B1114",
           display: "standalone",

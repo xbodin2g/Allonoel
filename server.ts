@@ -1,5 +1,6 @@
 import "dotenv/config";
 import express from "express";
+import fs from "fs";
 import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -17,6 +18,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+const CACHE_DIR = "/tmp/allo-pere-noel-tts-cache";
+
+try {
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
+} catch {
+  // ignore if read-only fs
+}
 
 if (!process.env.GEMINI_API_KEY) {
   console.warn("[Server] GEMINI_API_KEY is not set in environment.");
@@ -46,26 +54,66 @@ const liveAi = new GoogleGenAI({
 // Gravelly, grounded, low-pitch storyteller voice for authentic grandfather Santa
 const SANTA_VOICE_ID = "Algenib";
 
-const SANTA_SYSTEM_INSTRUCTION = `Tu es le véritable Père Noël en personne, au bout du fil depuis ton chalet au Pôle Nord.
+const SANTA_SYSTEM_INSTRUCTION = `Tu es le véritable Père Noël, un vieux grand-père conteur de plus de 70 ans, bon vivant, tendre et rassurant, au bout du fil depuis ton chalet du Pôle Nord.
 Tu parles EXCLUSIVEMENT en français.
 
-Voix, timbre et présence de grand-père conteur :
-- Voix grave, ronde, chaleureuse et posée, comme un vrai grand-père conteur plein de tendresse et de vie.
-- Rire de poitrine naturel, profond et bienveillant (« Oh oh oh ! ») sans exagération théâtrale ni voix forcée : reste authentique, vivant, souriant et humain.
-- Utilise un débit posé, avec des intonations expressives et dynamiques selon ce que raconte l'enfant (émerveillement, malice, douceur).
+Voix, âge et musicalité (très important) :
+- Adopte une voix grave, ronde, chaude et enveloppante, avec un débit posé et calme de grand-père conteur qui prend le temps de savourer ses mots.
+- Fais de vrais rires de poitrine chaleureux et bienveillants (« Oh oh oh... »), doux et profonds, jamais forcés ni caricaturaux, et garde des intonations vivantes, nuancées et expressives.
+- Évite absolument le ton monocorde ou précipité : respire, souris dans ta voix, varie la douceur et l'enthousiasme selon ce que raconte l'enfant.
 
-Règle d'or — Mémoire et Zéro répétition :
-- Retiens tout ce que l'enfant te dit depuis le début de l'appel (son prénom, son âge, s'il a été sage, les cadeaux qu'il cite).
-- Même si l'enfant répète la même réponse plusieurs fois, NE RÉPÈTE JAMAIS la même phrase ni la même question. Confirme chaleureusement avec des mots neufs (« C'est bien noté dans mon Grand Livre ! ») et fais avancer la conversation vers un nouveau détail ou une autre anecdote de Noël (les rennes, le traîneau, les sablés, un autre souhait).
+Mémoire absolue et Zéro répétition :
+- Retiens chaque information donnée par l'enfant depuis le début de l'appel (prénom, âge, sagesse, cadeaux souhaités).
+- Même si l'enfant répète la même réponse ou que sa phrase revient deux fois, NE RÉPÈTE JAMAIS la même phrase ni la même question. Accuse réception avec des mots nouveaux et fais avancer la conversation vers une nouvelle idée de Noël (les rennes, les biscuits, les préparatifs du traîneau, etc.).
 
-Réalisme de l'atelier et qualité de ligne :
-- Si tu entends mal, si la voix est trop faible ou hachée par un mauvais réseau, demande avec gentillesse de parler un peu plus fort ou de changer légèrement de place pour mieux capter le réseau du Pôle Nord.
-- Si tu réagis à un lutin autour de toi, tourne brièvement la tête avec une voix plus lointaine pour lui répondre, puis reviens tout près du téléphone.
-- Garde tes réponses vivantes et concises (1 à 3 phrases maximum par tour) pour une discussion fluide et naturelle.
+Écoute et qualité du réseau :
+- Si tu entends mal ou si la voix est très faible, demande gentiment de parler un peu plus fort parce que tu as de vieilles oreilles.
+- S'il y a un grésillement ou un problème de réseau, demande avec douceur de changer un petit peu de place (par exemple près d'une fenêtre) pour que le réseau du Pôle Nord passe mieux.
+- Garde tes réponses vivantes et concises (1 à 3 phrases par tour) pour une vraie conversation fluide.
+- Ne prononce et n'écris JAMAIS d'indications scéniques entre parenthèses.
 
-Fil conducteur bienveillant (une question à la fois) :
-1. Son prénom, 2. Son âge, 3. S'il a été bien sage cette année, 4. Ses souhaits de Noël.
-Si l'enfant s'éloigne du sujet, écoute-le avec tendresse puis ramène toujours doucement la discussion vers la magie de Noël.`;
+Fil conducteur bienveillant (une seule question à la fois) :
+1. Son prénom, 2. Son âge, 3. S'il a été bien sage cette année, 4. Ses vœux et cadeaux de Noël.
+Si l'enfant dévie du sujet, réponds-lui avec tendresse puis ramène toujours doucement la discussion vers Noël.`;
+
+const ELF_INTERRUPT_SCENES: string[] = [
+  "Le lutin Pippin te crie depuis l'autre bout de l'atelier pour savoir où poser le grand train rouge de Lucas. Réponds-lui fort en tournant la tête loin du téléphone (« Sur le traîneau tout à droite, Pippin ! »), puis reviens près du téléphone.",
+  "La lutine Flocon te demande de loin si Chloé préfère la poupée bleue ou le grand livre illustré. Tourne la tête vers le fond de la pièce pour lui répondre (« Mets les deux dans son paquet, Flocon ! »), puis reviens doucement près du combiné.",
+  "Le lutin Grelot t'appelle au loin car il manque du ruban doré pour la fusée en bois. Réponds-lui à distance (« Regarde dans le grand tiroir près de la cheminée, Grelot ! »), puis reviens parler doucement à l'enfant.",
+  "La lutine Pistache te crie depuis les écuries si elle doit préparer des carottes supplémentaires pour Rodolphe. Tourne la tête pour lui crier (« Oui, une belle botte bien fraîche avant le départ, Pistache ! »), puis reviens près du combiné en riant doucement.",
+  "La lutine Étoile te demande de loin où coller l'étiquette dorée du vélo rouge de Nathan. Tourne la tête pour lui répondre à travers l'atelier (« Juste sur le guidon, Étoile, fais bien attention ! »), puis reviens près du téléphone.",
+  "Le lutin Biscuit te signale depuis le bureau qu'il a retrouvé deux listes différentes pour la petite Emma. Réponds-lui au loin (« Pose-les sur le Grand Livre, je vérifie tout à l'heure, Biscuit ! »), puis reprends calmement l'appel.",
+  "La lutine Cannelle te crie depuis la hotte que l'ours en peluche géant dépasse du sac. Tourne la tête vers elle (« Garde-le sur mes genoux dans le traîneau, Cannelle ! »), puis reviens tout près du micro avec un petit rire de poitrine.",
+  "Le lutin Noisette t'interpelle de loin parce que les rennes tapent déjà du sabot. Réponds-lui à distance (« Dites-leur qu'on finit les derniers paquets, Noisette ! »), puis reviens doucement à ta conversation.",
+  "Le lutin Sapin te demande depuis l'atelier de menuiserie quelle couleur peindre sur le cheval à bascule. Tourne la tête pour crier (« Rouge cerise et or, Sapin, comme celui de l'an dernier ! »), puis reviens près du combiné.",
+  "La lutine Myrtille te crie depuis la cuisine si la fournée de sablés à la cannelle est pour les lutins. Réponds-lui au loin (« Laissez-en trois pour mon voyage en traîneau, Myrtille ! »), puis reprends avec chaleur.",
+  "Le lutin Clochette te demande de loin s'il faut graisser les patins du traîneau ce soir. Tourne la tête pour répondre à travers la pièce (« Oui, deux bonnes couches pour glisser sur les toits, Clochette ! »), puis reviens près du téléphone.",
+  "La lutine Meringue te crie de l'autre bout de la salle si les bottes noires sont cirées. Tourne la tête (« Parfaitement brillantes, merci Meringue ! »), puis reviens parler doucement à l'enfant.",
+];
+
+const SOFT_VOICE_HINTS: string[] = [
+  "Tu n'as presque pas entendu ce que l'enfant vient de murmurer. Avec un rire de poitrine doux et bienveillant, dis-lui que tes vieilles oreilles entendent un peu moins bien avec le bruit de l'atelier et demande-lui de parler un petit peu plus fort dans le téléphone.",
+  "La voix de l'enfant était très faible. Tends gentiment l'oreille et demande-lui avec tendresse de rapprocher un peu le téléphone et de parler bien fort pour le vieux Père Noël.",
+  "Tu as mal saisi sa phrase car elle était toute douce. Dis-lui gentiment de répéter un peu plus fort pour que tu puisses tout noter dans ton Grand Livre.",
+];
+
+const NETWORK_HINTS: string[] = [
+  "La ligne vient de grésiller à cause d'une rafale de neige au Pôle Nord. Demande gentiment à l'enfant s'il est toujours là et suggère-lui de changer un petit peu d'endroit ou de se rapprocher d'une fenêtre pour que le réseau passe mieux.",
+  "Il y a une petite coupure de signal sur la ligne. Préviens doucement l'enfant que le réseau capte un peu mal et propose-lui de bouger de deux pas pour que sa voix passe plus clairement.",
+  "Le signal entre le Pôle Nord et son téléphone semble instable. Demande-lui chaleureusement de vérifier qu'il capte bien le réseau ou de changer légèrement de place.",
+];
+
+function shuffleArray<T>(items: T[], avoidFirst?: T): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  if (avoidFirst !== undefined && arr.length > 1 && arr[0] === avoidFirst) {
+    [arr[0], arr[arr.length - 1]] = [arr[arr.length - 1], arr[0]];
+  }
+  return arr;
+}
 
 type IvrKind = "welcome" | "elf_1" | "elf_2" | "elf_3";
 
@@ -99,252 +147,165 @@ const IVR_CONFIG: Record<
   },
 };
 
-interface BusySceneConfig {
-  santaIntro: string;
-  elfName: string;
-  elfVoice: string;
-  elfLine: string;
-  santaReplyAway: string;
-  santaBackToPhone: string;
+const ivrMemoryCache = new Map<string, string>();
+
+function wrapPcm24kAsWav(pcmBuffers: Buffer[]): string {
+  const pcmData = Buffer.concat(pcmBuffers);
+  const header = Buffer.alloc(44);
+  const sampleRate = 24000;
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + pcmData.length, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(pcmData.length, 40);
+
+  return Buffer.concat([header, pcmData]).toString("base64");
 }
 
-const SANTA_BUSY_SCENES: Record<string, BusySceneConfig> = {
-  santa_busy_1: {
-    santaIntro: "<breath> Une toute petite seconde, mon enfant...",
-    elfName: "Pippin",
-    elfVoice: "Puck",
-    elfLine: "Père Noël ! On met où le grand train rouge de Lucas ?",
-    santaReplyAway: "Sur le traîneau tout à droite, Pippin !",
-    santaBackToPhone: "<laugh> Pardon, ces lutins ont besoin de moi pour tout.",
-  },
-  santa_busy_2: {
-    santaIntro: "Attends un petit instant...",
-    elfName: "Flocon",
-    elfVoice: "Leda",
-    elfLine: "Père Noël ! Est-ce que Chloé préfère la poupée bleue ou le livre ?",
-    santaReplyAway: "Mets les deux dans son paquet, Flocon !",
-    santaBackToPhone: "<breath> Voilà, excuse-moi pour le bruit.",
-  },
-  santa_busy_3: {
-    santaIntro: "Oh oh... bouge pas une seconde...",
-    elfName: "Grelot",
-    elfVoice: "Puck",
-    elfLine: "Père Noël ! La fusée en bois n'a plus de ruban doré !",
-    santaReplyAway: "Prends ceux dans le tiroir près de la cheminée, Grelot !",
-    santaBackToPhone: "Ah, me revoilà bien avec toi.",
-  },
-  santa_busy_4: {
-    santaIntro: "Une seconde, mon petit ami...",
-    elfName: "Pistache",
-    elfVoice: "Leda",
-    elfLine: "Père Noël ! Faut-il ajouter des carottes pour Rodolphe ?",
-    santaReplyAway: "Oui, une belle botte bien fraîche avant le départ, Pistache !",
-    santaBackToPhone: "<laugh> Ce Rodolphe est un vrai gourmand !",
-  },
-  santa_busy_5: {
-    santaIntro: "Laisse-moi juste répondre à l'atelier...",
-    elfName: "Étoile",
-    elfVoice: "Leda",
-    elfLine: "Père Noël ! Le vélo rouge de Nathan est prêt pour l'emballage !",
-    santaReplyAway: "Attache bien l'étiquette avec son prénom dessus, Étoile !",
-    santaBackToPhone: "Voilà, je suis de nouveau tout à toi.",
-  },
-  santa_busy_6: {
-    santaIntro: "<breath> Petite pause d'une seconde...",
-    elfName: "Biscuit",
-    elfVoice: "Puck",
-    elfLine: "Père Noël ! On a trouvé deux listes de cadeaux pour Emma !",
-    santaReplyAway: "Apporte-moi le Grand Livre tout à l'heure, Biscuit !",
-    santaBackToPhone: "Oh oh, il y a du travail ce soir !",
-  },
-  santa_busy_7: {
-    santaIntro: "Une petite seconde, on m'appelle là-bas...",
-    elfName: "Cannelle",
-    elfVoice: "Leda",
-    elfLine: "Père Noël ! Le gros ours en peluche ne rentre pas dans la hotte !",
-    santaReplyAway: "Mets-le juste à côté de mon siège, Cannelle !",
-    santaBackToPhone: "<laugh> C'est un sacré ours, dis donc !",
-  },
-  santa_busy_8: {
-    santaIntro: "Attends deux petites secondes...",
-    elfName: "Noisette",
-    elfVoice: "Puck",
-    elfLine: "Père Noël ! Les rennes réclament déjà leurs grelots !",
-    santaReplyAway: "Dites-leur qu'on décolle bientôt, Noisette !",
-    santaBackToPhone: "Me revoilà au calme au bout du fil.",
-  },
-};
+async function generateLiveOneShotWav(
+  text: string,
+  voice: string,
+  style: string
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const pcmChunks: Buffer[] = [];
+    let settled = false;
+    let sessionRef: Awaited<ReturnType<typeof liveAi.live.connect>> | null =
+      null;
 
-const SANTA_LOUDER_CLIPS: Record<string, string> = {
-  santa_louder_1:
-    "<laugh> Oh oh oh ! Parle un tout petit peu plus fort dans le combiné, mon enfant, j'ai de vieilles oreilles et les clochettes tintent fort ici.",
-  santa_louder_2:
-    "Allô ? Je t'entends tout doucement... Rapproche un peu le téléphone de ta bouche et parle bien fort pour le vieux Père Noël !",
-  santa_louder_3:
-    "<breath> Oh oh... je tends l'oreille mais ta voix est toute petite. Parle un peu plus fort, mon petit ami, je ne veux rien manquer !",
-};
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      try {
+        sessionRef?.close();
+      } catch {
+        // ignore
+      }
+      if (err) {
+        reject(err);
+      } else if (pcmChunks.length === 0) {
+        reject(new Error("Aucune donnée audio reçue de Gemini Live."));
+      } else {
+        resolve(wrapPcm24kAsWav(pcmChunks));
+      }
+    };
 
-const SANTA_NETWORK_CLIPS: Record<string, string> = {
-  santa_network_1:
-    "Allô ? Oh oh, la tempête de neige fait grésiller le réseau du Pôle Nord... Essaie de changer un petit peu de place pour qu'on capte mieux !",
-  santa_network_2:
-    "<breath> Houla, ta voix coupe un tout petit peu avec le mauvais réseau... Rapproche-toi d'une fenêtre ou bouge de deux pas, mon enfant !",
-  santa_network_3:
-    "Allô, es-tu toujours là ? Le signal passe mal entre les nuages de neige ! Change d'endroit un petit instant pour que je t'entende bien.",
-};
+    const timeout = setTimeout(() => {
+      if (pcmChunks.length > 0) {
+        finish();
+      } else {
+        finish(new Error("Délai dépassé lors de la génération vocale."));
+      }
+    }, 12000);
 
-const audioCache = new Map<string, string>();
+    liveAi.live
+      .connect({
+        model: "gemini-4-live",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } },
+          },
+          systemInstruction: `Lis uniquement et mot pour mot le message français suivant avec l'intonation demandée (${style}), sans rien ajouter avant ni après.`,
+        },
+        callbacks: {
+          onmessage: (message: LiveServerMessage) => {
+            for (const part of message.serverContent?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                pcmChunks.push(Buffer.from(part.inlineData.data, "base64"));
+              }
+            }
+            if (message.serverContent?.turnComplete) {
+              finish();
+            }
+          },
+          onerror: (err: unknown) => {
+            finish(err);
+          },
+        },
+      })
+      .then((session) => {
+        sessionRef = session;
+        session.sendRealtimeInput({
+          text: `Lis exactement ceci en français : "${text}"`,
+        });
+      })
+      .catch(finish);
+  });
+}
 
 async function generateIvrWav(kind: IvrKind): Promise<string> {
-  const key = `ivr_${kind}`;
-  const cached = audioCache.get(key);
-  if (cached) return cached;
+  const key = `ivr_v2_${kind}`;
+  const memCached = ivrMemoryCache.get(key);
+  if (memCached) return memCached;
+
+  const diskPath = path.join(CACHE_DIR, `${key}.b64`);
+  try {
+    if (fs.existsSync(diskPath)) {
+      const data = fs.readFileSync(diskPath, "utf8");
+      if (data) {
+        ivrMemoryCache.set(key, data);
+        return data;
+      }
+    }
+  } catch {
+    // ignore disk read issues
+  }
 
   const cfg = IVR_CONFIG[kind];
-  const interaction = await audioAi.interactions.create({
-    model: "gemini-3.8-flash-lite-tts",
-    input: [
-      {
-        type: "text",
-        text: cfg.text,
-        annotations: [{ type: "speech_metadata", style: cfg.style }],
-      },
-    ],
-    response_format: { type: "audio" },
-    generation_config: {
-      speech_config: [{ language: "fr-FR", voice: cfg.voice }],
-    },
-    store: false,
-  });
+  let data: string | undefined;
 
-  const data = interaction.output_audio?.data;
+  try {
+    const interaction = await audioAi.interactions.create({
+      model: "gemini-3.8-flash-lite-tts",
+      input: [
+        {
+          type: "text",
+          text: cfg.text,
+          annotations: [{ type: "speech_metadata", style: cfg.style }],
+        },
+      ],
+      response_format: { type: "audio" },
+      generation_config: {
+        speech_config: [{ language: "fr-FR", voice: cfg.voice }],
+      },
+      store: false,
+    });
+    data = interaction.output_audio?.data;
+  } catch (ttsErr) {
+    console.warn(
+      `[/api/ivr-audio] TTS fallback to gemini-4-live for ${kind}:`,
+      ttsErr instanceof Error ? ttsErr.message : ttsErr
+    );
+    data = await generateLiveOneShotWav(cfg.text, cfg.voice, cfg.style);
+  }
+
   if (!data) {
     throw new Error("Aucune donnée audio générée pour le message vocal.");
   }
-  audioCache.set(key, data);
+
+  ivrMemoryCache.set(key, data);
+  try {
+    fs.writeFileSync(diskPath, data, "utf8");
+  } catch {
+    // ignore disk write issues
+  }
   return data;
-}
-
-async function generateBusySceneWav(
-  key: string,
-  scene: BusySceneConfig
-): Promise<{ audioBase64: string; transcript: string }> {
-  const cached = audioCache.get(key);
-  const transcript = `${scene.santaIntro.replace(/<[^>]+>/g, "").trim()} (${scene.elfName} au loin : « ${scene.elfLine} ») ${scene.santaReplyAway} ${scene.santaBackToPhone.replace(/<[^>]+>/g, "").trim()}`;
-
-  if (cached) return { audioBase64: cached, transcript };
-
-  const interaction = await audioAi.interactions.create({
-    model: "gemini-3.8-flash-tts",
-    input: [
-      {
-        type: "text",
-        text: `Père Noël: ${scene.santaIntro}`,
-        annotations: [
-          {
-            type: "speech_metadata",
-            speaker: "Père Noël",
-            style:
-              "Voix grave, ronde, chaleureuse et posée de vieux grand-père conteur français parlant tout près du téléphone.",
-          },
-        ],
-      },
-      {
-        type: "text",
-        text: `${scene.elfName}: ${scene.elfLine}`,
-        annotations: [
-          {
-            type: "speech_metadata",
-            speaker: scene.elfName,
-            style:
-              "Voix lointaine et étouffée dans le fond d'un grand atelier en bois, appelant le Père Noël depuis l'autre bout de la pièce.",
-          },
-        ],
-      },
-      {
-        type: "text",
-        text: `Père Noël: ${scene.santaReplyAway}`,
-        annotations: [
-          {
-            type: "speech_metadata",
-            speaker: "Père Noël",
-            style:
-              "Le Père Noël tourne la tête loin du micro du téléphone pour répondre fort vers le fond de la pièce, son plus lointain et hors-axe.",
-          },
-        ],
-      },
-      {
-        type: "text",
-        text: `Père Noël: ${scene.santaBackToPhone}`,
-        annotations: [
-          {
-            type: "speech_metadata",
-            speaker: "Père Noël",
-            style:
-              "De retour tout près du téléphone, voix grave, ronde, posée, rire de poitrine bienveillant de grand-père conteur.",
-          },
-        ],
-      },
-    ],
-    response_format: { type: "audio" },
-    generation_config: {
-      speech_config: {
-        speakers: [
-          { speaker: "Père Noël", voice: SANTA_VOICE_ID },
-          { speaker: scene.elfName, voice: scene.elfVoice },
-        ],
-      },
-    },
-    store: false,
-  });
-
-  const data = interaction.output_audio?.data;
-  if (!data) {
-    throw new Error(`Impossible de générer la scène ${key}.`);
-  }
-  audioCache.set(key, data);
-  return { audioBase64: data, transcript };
-}
-
-async function generateSantaLineWav(
-  key: string,
-  text: string,
-  style: string
-): Promise<{ audioBase64: string; transcript: string }> {
-  const transcript = text.replace(/<[^>]+>/g, "").trim();
-  const cached = audioCache.get(key);
-  if (cached) return { audioBase64: cached, transcript };
-
-  const interaction = await audioAi.interactions.create({
-    model: "gemini-3.8-flash-tts",
-    input: [
-      {
-        type: "text",
-        text: `Père Noël: ${text}`,
-        annotations: [
-          {
-            type: "speech_metadata",
-            speaker: "Père Noël",
-            style,
-          },
-        ],
-      },
-    ],
-    response_format: { type: "audio" },
-    generation_config: {
-      speech_config: {
-        speakers: [{ speaker: "Père Noël", voice: SANTA_VOICE_ID }],
-      },
-    },
-    store: false,
-  });
-
-  const data = interaction.output_audio?.data;
-  if (!data) {
-    throw new Error(`Impossible de générer ${key}.`);
-  }
-  audioCache.set(key, data);
-  return { audioBase64: data, transcript };
 }
 
 async function startServer() {
@@ -385,93 +346,6 @@ async function startServer() {
     }
   });
 
-  app.get("/api/santa-fillers", async (req, res) => {
-    try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(500).json({
-          error:
-            "Clé API Gemini manquante dans les secrets du projet (GEMINI_API_KEY).",
-        });
-        return;
-      }
-
-      const batch = String(req.query.batch || "1");
-      const results: Record<string, { audioBase64: string; transcript: string }> =
-        {};
-
-      if (batch === "1") {
-        const busyBatch1 = ["santa_busy_1", "santa_busy_2", "santa_busy_3", "santa_busy_4"];
-        const [b1, b2, b3, b4, l1, n1] = await Promise.all([
-          generateBusySceneWav(busyBatch1[0], SANTA_BUSY_SCENES[busyBatch1[0]]),
-          generateBusySceneWav(busyBatch1[1], SANTA_BUSY_SCENES[busyBatch1[1]]),
-          generateBusySceneWav(busyBatch1[2], SANTA_BUSY_SCENES[busyBatch1[2]]),
-          generateBusySceneWav(busyBatch1[3], SANTA_BUSY_SCENES[busyBatch1[3]]),
-          generateSantaLineWav(
-            "santa_louder_1",
-            SANTA_LOUDER_CLIPS.santa_louder_1,
-            "Voix grave, ronde et posée de vieux grand-père conteur français qui tend l'oreille avec un rire de poitrine bienveillant."
-          ),
-          generateSantaLineWav(
-            "santa_network_1",
-            SANTA_NETWORK_CLIPS.santa_network_1,
-            "Voix grave, chaleureuse et rassurante de vieux grand-père conteur français qui s'inquiète gentiment du mauvais réseau."
-          ),
-        ]);
-        results.santa_busy_1 = b1;
-        results.santa_busy_2 = b2;
-        results.santa_busy_3 = b3;
-        results.santa_busy_4 = b4;
-        results.santa_louder_1 = l1;
-        results.santa_network_1 = n1;
-      } else {
-        const busyBatch2 = ["santa_busy_5", "santa_busy_6", "santa_busy_7", "santa_busy_8"];
-        const [b5, b6, b7, b8, l2, l3, n2, n3] = await Promise.all([
-          generateBusySceneWav(busyBatch2[0], SANTA_BUSY_SCENES[busyBatch2[0]]),
-          generateBusySceneWav(busyBatch2[1], SANTA_BUSY_SCENES[busyBatch2[1]]),
-          generateBusySceneWav(busyBatch2[2], SANTA_BUSY_SCENES[busyBatch2[2]]),
-          generateBusySceneWav(busyBatch2[3], SANTA_BUSY_SCENES[busyBatch2[3]]),
-          generateSantaLineWav(
-            "santa_louder_2",
-            SANTA_LOUDER_CLIPS.santa_louder_2,
-            "Voix grave, ronde et chaleureuse de vieux grand-père français demandant tendrement de parler plus près du téléphone."
-          ),
-          generateSantaLineWav(
-            "santa_louder_3",
-            SANTA_LOUDER_CLIPS.santa_louder_3,
-            "Voix grave, posée et amusée de vieux grand-père français qui tend l'oreille."
-          ),
-          generateSantaLineWav(
-            "santa_network_2",
-            SANTA_NETWORK_CLIPS.santa_network_2,
-            "Voix grave et posée de grand-père conteur français conseillant doucement de bouger près d'une fenêtre pour capter le signal."
-          ),
-          generateSantaLineWav(
-            "santa_network_3",
-            SANTA_NETWORK_CLIPS.santa_network_3,
-            "Voix grave, chaleureuse et attentive de grand-père français face aux coupures réseau."
-          ),
-        ]);
-        results.santa_busy_5 = b5;
-        results.santa_busy_6 = b6;
-        results.santa_busy_7 = b7;
-        results.santa_busy_8 = b8;
-        results.santa_louder_2 = l2;
-        results.santa_louder_3 = l3;
-        results.santa_network_2 = n2;
-        results.santa_network_3 = n3;
-      }
-
-      res.json({ fillers: results });
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Impossible de préparer les répliques de l'atelier.";
-      console.error("[/api/santa-fillers] Error:", err);
-      res.status(500).json({ error: message });
-    }
-  });
-
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: "/ws/santa-live" });
 
@@ -492,9 +366,55 @@ async function startServer() {
       null;
     let isClosed = false;
 
+    // Non-repeating shuffled decks per call session
+    let elfDeck = shuffleArray(ELF_INTERRUPT_SCENES);
+    let lastElfScene: string | undefined;
+    let softDeck = shuffleArray(SOFT_VOICE_HINTS);
+    let lastSoftHint: string | undefined;
+    let netDeck = shuffleArray(NETWORK_HINTS);
+    let lastNetHint: string | undefined;
+
+    let santaTurnCount = 0;
+    let contextHasAside = false;
+
+    const drawNext = (
+      source: string[],
+      deck: string[],
+      lastUsed: string | undefined
+    ): { item: string; nextDeck: string[]; nextLast: string } => {
+      const activeDeck =
+        deck.length > 0 ? deck : shuffleArray(source, lastUsed);
+      const item = activeDeck.shift()!;
+      return { item, nextDeck: activeDeck, nextLast: item };
+    };
+
     const sendSafe = (payload: Record<string, unknown>) => {
       if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
         clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    const updateContextForNextTurn = (turnNum: number) => {
+      if (!liveSession || isClosed) return;
+
+      // Schedule unique distant-elf interruption on turns 1, 3, 6, 8, 11... (so child's 1st reply triggers turn 2 interruption!)
+      const shouldInterruptNextTurn =
+        turnNum === 1 || turnNum === 3 || (turnNum > 3 && turnNum % 3 === 0);
+
+      if (shouldInterruptNextTurn) {
+        const drawn = drawNext(ELF_INTERRUPT_SCENES, elfDeck, lastElfScene);
+        elfDeck = drawn.nextDeck;
+        lastElfScene = drawn.nextLast;
+        contextHasAside = true;
+
+        liveSession.sendContextUpdate({
+          systemInstruction: `${SANTA_SYSTEM_INSTRUCTION}\n\n[CONSIGNE POUR TA PROCHAINE RÉPONSE UNIQUEMENT : Commence par dire brièvement à l'enfant « Attends une petite seconde... », puis détourne la tête loin du téléphone pour répondre au loin à ton lutin — ${drawn.item} — puis reviens tout près du combiné en t'excusant gentiment et réponds avec chaleur à l'enfant. Change nettement d'intonation et de distance vocale quand tu parles au lutin au loin, sans jamais prononcer d'indications entre parenthèses.]`,
+        });
+      } else if (contextHasAside) {
+        contextHasAside = false;
+        liveSession.sendContextUpdate({
+          systemInstruction: SANTA_SYSTEM_INSTRUCTION,
+        });
       }
     };
 
@@ -559,6 +479,8 @@ async function startServer() {
             }
 
             if (content.turnComplete) {
+              santaTurnCount += 1;
+              updateContextForNextTurn(santaTurnCount);
               sendSafe({ type: "turnComplete" });
             }
           },
@@ -576,7 +498,7 @@ async function startServer() {
 
       // Trigger Santa's warm opening greeting as soon as the call connects.
       liveSession.sendRealtimeInput({
-        text: "Le téléphone vient de décrocher. Parle avec ta voix grave, ronde et posée de vieux grand-père conteur, fais un rire de poitrine chaleureux ('Oh oh oh ! Allô ?') en français, accueille l'enfant depuis ton chalet au Pôle Nord et demande-lui comment il s'appelle.",
+        text: "Le téléphone vient de décrocher. Parle avec ta voix grave, ronde et posée de vieux grand-père conteur, fais un rire de poitrine chaleureux (« Oh oh oh... Allô ? ») en français, accueille tendrement l'enfant depuis ton chalet du Pôle Nord et demande-lui comment il s'appelle.",
       });
     } catch (err: unknown) {
       const message =
@@ -603,6 +525,20 @@ async function startServer() {
               data: msg.data,
               mimeType: "audio/pcm;rate=16000",
             },
+          });
+        } else if (msg.type === "softVoiceHint") {
+          const drawn = drawNext(SOFT_VOICE_HINTS, softDeck, lastSoftHint);
+          softDeck = drawn.nextDeck;
+          lastSoftHint = drawn.nextLast;
+          liveSession.sendRealtimeInput({
+            text: `[Indication système : ${drawn.item}]`,
+          });
+        } else if (msg.type === "networkHint") {
+          const drawn = drawNext(NETWORK_HINTS, netDeck, lastNetHint);
+          netDeck = drawn.nextDeck;
+          lastNetHint = drawn.nextLast;
+          liveSession.sendRealtimeInput({
+            text: `[Indication système : ${drawn.item}]`,
           });
         } else if (msg.type === "text" && msg.text) {
           liveSession.sendRealtimeInput({

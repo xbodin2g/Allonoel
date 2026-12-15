@@ -33,44 +33,7 @@ export interface SantaChecklist {
   wishesMentioned: boolean;
 }
 
-interface SantaFillerEntry {
-  audioBase64: string;
-  transcript: string;
-}
-
 const DEFAULT_NUMBER = "25 12 2026";
-const ALL_BUSY_KEYS = [
-  "santa_busy_1",
-  "santa_busy_2",
-  "santa_busy_3",
-  "santa_busy_4",
-  "santa_busy_5",
-  "santa_busy_6",
-  "santa_busy_7",
-  "santa_busy_8",
-];
-const ALL_LOUDER_KEYS = [
-  "santa_louder_1",
-  "santa_louder_2",
-  "santa_louder_3",
-];
-const ALL_NETWORK_KEYS = [
-  "santa_network_1",
-  "santa_network_2",
-  "santa_network_3",
-];
-
-function shuffleKeys(keys: string[], lastPlayed?: string | null): string[] {
-  const arr = [...keys];
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  if (lastPlayed && arr.length > 1 && arr[0] === lastPlayed) {
-    [arr[0], arr[arr.length - 1]] = [arr[arr.length - 1], arr[0]];
-  }
-  return arr;
-}
 
 export function useSantaPhone() {
   const [dialedNumber, setDialedNumber] = useState<string>("");
@@ -101,27 +64,11 @@ export function useSantaPhone() {
   const ivrCacheRef = useRef<
     Map<string, { audioBase64: string; transcript: string }>
   >(new Map());
-  const santaFillersRef = useRef<Record<string, SantaFillerEntry>>({});
-  const fillersLoadingRef = useRef<{ batch1: boolean; batch2: boolean }>({
-    batch1: false,
-    batch2: false,
-  });
-
-  // Non-repeating shuffled decks for interruptions, louder requests, and network issues
-  const busyDeckRef = useRef<string[]>([]);
-  const louderDeckRef = useRef<string[]>([]);
-  const networkDeckRef = useRef<string[]>([]);
-  const lastBusyKeyRef = useRef<string | null>(null);
-  const lastLouderKeyRef = useRef<string | null>(null);
-  const lastNetworkKeyRef = useRef<string | null>(null);
 
   const currentChildTranscriptIdRef = useRef<string | null>(null);
   const currentSantaTranscriptIdRef = useRef<string | null>(null);
   const lastChildUtteranceRef = useRef<string>("");
 
-  // Latency masking & quiet-voice / network detection refs
-  const isFillerPlayingRef = useRef<boolean>(false);
-  const pendingSantaChunksRef = useRef<string[]>([]);
   const waitingForResponseTimerRef = useRef<number | null>(null);
   const networkStallTimerRef = useRef<number | null>(null);
   const speechStateRef = useRef<{
@@ -137,7 +84,6 @@ export function useSantaPhone() {
     peakRms: 0,
     handledSilenceForTurn: true,
   });
-  const lastFillerAtRef = useRef<number>(0);
   const lastLouderPromptAtRef = useRef<number>(0);
   const lastNetworkPromptAtRef = useRef<number>(0);
   const santaHasRespondedThisTurnRef = useRef<boolean>(false);
@@ -230,48 +176,6 @@ export function useSantaPhone() {
     []
   );
 
-  const preloadSantaFillers = useCallback(async () => {
-    if (!fillersLoadingRef.current.batch1) {
-      fillersLoadingRef.current.batch1 = true;
-      try {
-        const res = await fetch("./api/santa-fillers?batch=1");
-        if (res.ok) {
-          const data = (await res.json()) as {
-            fillers?: Record<string, SantaFillerEntry>;
-          };
-          if (data.fillers) {
-            santaFillersRef.current = {
-              ...santaFillersRef.current,
-              ...data.fillers,
-            };
-          }
-        }
-      } catch {
-        fillersLoadingRef.current.batch1 = false;
-      }
-    }
-
-    if (!fillersLoadingRef.current.batch2) {
-      fillersLoadingRef.current.batch2 = true;
-      try {
-        const res = await fetch("./api/santa-fillers?batch=2");
-        if (res.ok) {
-          const data = (await res.json()) as {
-            fillers?: Record<string, SantaFillerEntry>;
-          };
-          if (data.fillers) {
-            santaFillersRef.current = {
-              ...santaFillersRef.current,
-              ...data.fillers,
-            };
-          }
-        }
-      } catch {
-        fillersLoadingRef.current.batch2 = false;
-      }
-    }
-  }, []);
-
   const fetchIvrAudio = useCallback(
     async (kind: "welcome" | "elf_1" | "elf_2" | "elf_3") => {
       const cached = ivrCacheRef.current.get(kind);
@@ -321,8 +225,6 @@ export function useSantaPhone() {
 
   const cleanupMediaAndSocket = useCallback(() => {
     cancelTimers();
-    isFillerPlayingRef.current = false;
-    pendingSantaChunksRef.current = [];
 
     if (stopRingRef.current) {
       stopRingRef.current();
@@ -436,85 +338,19 @@ export function useSantaPhone() {
     [appendTranscript, fetchIvrAudio]
   );
 
-  const drawNextClipKey = useCallback(
-    (
-      pool: string[],
-      deckRef: React.MutableRefObject<string[]>,
-      lastKeyRef: React.MutableRefObject<string | null>
-    ): string | null => {
-      const fillers = santaFillersRef.current;
-      const available = pool.filter((k) => Boolean(fillers[k]?.audioBase64));
-      if (available.length === 0) return null;
-
-      deckRef.current = deckRef.current.filter((k) => available.includes(k));
-      if (deckRef.current.length === 0) {
-        deckRef.current = shuffleKeys(available, lastKeyRef.current);
-      }
-      const nextKey = deckRef.current.shift()!;
-      lastKeyRef.current = nextKey;
-      return nextKey;
-    },
-    []
-  );
-
-  const triggerSantaFiller = useCallback(
-    (kind: "busy" | "louder" | "network") => {
-      const player = playerRef.current;
-      if (!player || phaseRef.current !== "santa_live") return;
-      if (isFillerPlayingRef.current || player.isPlayingPcmOrIvr()) return;
-
-      let key: string | null = null;
-      if (kind === "busy") {
-        key = drawNextClipKey(ALL_BUSY_KEYS, busyDeckRef, lastBusyKeyRef);
-      } else if (kind === "louder") {
-        key = drawNextClipKey(ALL_LOUDER_KEYS, louderDeckRef, lastLouderKeyRef);
-      } else {
-        key = drawNextClipKey(ALL_NETWORK_KEYS, networkDeckRef, lastNetworkKeyRef);
-      }
-
-      if (!key) return;
-      const entry = santaFillersRef.current[key];
-      if (!entry?.audioBase64) return;
-
-      isFillerPlayingRef.current = true;
-      appendTranscript("santa", "Père Noël", entry.transcript);
-
-      void player
-        .playWavBase64(entry.audioBase64, {
-          santaTone: true,
-          onEnded: () => {
-            isFillerPlayingRef.current = false;
-            const queued = pendingSantaChunksRef.current;
-            pendingSantaChunksRef.current = [];
-            if (queued.length > 0 && playerRef.current) {
-              for (const chunk of queued) {
-                playerRef.current.enqueuePcm24k(chunk, true);
-              }
-            }
-          },
-        })
-        .catch(() => {
-          isFillerPlayingRef.current = false;
-          const queued = pendingSantaChunksRef.current;
-          pendingSantaChunksRef.current = [];
-          for (const chunk of queued) {
-            playerRef.current?.enqueuePcm24k(chunk, true);
-          }
-        });
-    },
-    [appendTranscript, drawNextClipKey]
-  );
-
-  // Trigger network relocation message if browser connection drops mid-call
+  // When browser regains online connectivity mid-call, let Santa smoothly ask to change spot if needed
   useEffect(() => {
-    const onOffline = () => {
-      if (phaseRef.current === "santa_live") {
-        triggerSantaFiller("network");
+    const onOnline = () => {
+      if (
+        phaseRef.current === "santa_live" &&
+        wsRef.current?.readyState === WebSocket.OPEN
+      ) {
+        wsRef.current.send(JSON.stringify({ type: "networkHint" }));
       }
     };
-    window.addEventListener("offline", onOffline);
-    return () => window.removeEventListener("offline", onOffline);
-  }, [triggerSantaFiller]);
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, []);
 
   const connectToSantaLive = useCallback(async () => {
     const sessionId = callSessionIdRef.current;
@@ -524,8 +360,6 @@ export function useSantaPhone() {
     player.stopIvr();
     player.clearPcmQueue();
     cancelTimers();
-    isFillerPlayingRef.current = false;
-    pendingSantaChunksRef.current = [];
     santaHasRespondedThisTurnRef.current = false;
     lastChildUtteranceRef.current = "";
 
@@ -533,8 +367,6 @@ export function useSantaPhone() {
     setPhase("connecting_santa");
     setElfChoice(null);
     setErrorMessage(null);
-
-    void preloadSantaFillers();
 
     try {
       await player.ensureResumed();
@@ -625,9 +457,7 @@ export function useSantaPhone() {
 
       const now = Date.now();
       const st = speechStateRef.current;
-      const isSantaTalking =
-        isFillerPlayingRef.current ||
-        Boolean(playerRef.current?.isPlayingPcmOrIvr());
+      const isSantaTalking = Boolean(playerRef.current?.isPlayingPcmOrIvr());
 
       if (!isSantaTalking && phaseRef.current === "santa_live") {
         if (rms > 0.009) {
@@ -645,61 +475,55 @@ export function useSantaPhone() {
         } else if (
           st.speaking &&
           !st.handledSilenceForTurn &&
-          now - st.lastSoundAt > 360
+          now - st.lastSoundAt > 380
         ) {
           const speechDuration = st.lastSoundAt - st.startedAt;
           st.speaking = false;
           st.handledSilenceForTurn = true;
 
-          if (speechDuration > 320 && !santaHasRespondedThisTurnRef.current) {
-            const wasVeryQuiet = st.peakRms < 0.023;
+          if (speechDuration > 350 && !santaHasRespondedThisTurnRef.current) {
+            const wasVeryQuiet = st.peakRms < 0.022;
             cancelTimers();
 
-            // 1. If Gemini Live takes > 900ms, smoothly trigger non-repeating elf aside or speak-louder prompt
-            waitingForResponseTimerRef.current = window.setTimeout(() => {
-              if (
-                callSessionIdRef.current !== sessionId ||
-                santaHasRespondedThisTurnRef.current ||
-                isFillerPlayingRef.current ||
-                playerRef.current?.isPlayingPcmOrIvr()
-              ) {
-                return;
-              }
-
-              const t = Date.now();
-              if (!navigator.onLine || ws.readyState !== WebSocket.OPEN) {
-                if (t - lastNetworkPromptAtRef.current > 8000) {
-                  lastNetworkPromptAtRef.current = t;
-                  triggerSantaFiller("network");
+            // If child whispered and Live didn't trigger after 1.6s, ask Santa via Live to ask them to speak louder
+            if (wasVeryQuiet) {
+              waitingForResponseTimerRef.current = window.setTimeout(() => {
+                if (
+                  callSessionIdRef.current !== sessionId ||
+                  santaHasRespondedThisTurnRef.current ||
+                  playerRef.current?.isPlayingPcmOrIvr()
+                ) {
+                  return;
                 }
-                return;
-              }
+                const t = Date.now();
+                if (
+                  t - lastLouderPromptAtRef.current > 12000 &&
+                  ws.readyState === WebSocket.OPEN
+                ) {
+                  lastLouderPromptAtRef.current = t;
+                  ws.send(JSON.stringify({ type: "softVoiceHint" }));
+                }
+              }, 1600);
+            }
 
-              if (wasVeryQuiet && t - lastLouderPromptAtRef.current > 12000) {
-                lastLouderPromptAtRef.current = t;
-                triggerSantaFiller("louder");
-              } else if (!wasVeryQuiet && t - lastFillerAtRef.current > 4500) {
-                lastFillerAtRef.current = t;
-                triggerSantaFiller("busy");
-              }
-            }, 900);
-
-            // 2. If network is severely stalled (> 4.5s with zero server response), ask child to change spot for better reception
+            // If network stalled for > 3.8s with zero response, ask child to move for better reception
             networkStallTimerRef.current = window.setTimeout(() => {
               if (
                 callSessionIdRef.current !== sessionId ||
                 santaHasRespondedThisTurnRef.current ||
-                isFillerPlayingRef.current ||
                 playerRef.current?.isPlayingPcmOrIvr()
               ) {
                 return;
               }
               const t = Date.now();
-              if (t - lastNetworkPromptAtRef.current > 14000) {
+              if (
+                t - lastNetworkPromptAtRef.current > 14000 &&
+                ws.readyState === WebSocket.OPEN
+              ) {
                 lastNetworkPromptAtRef.current = t;
-                triggerSantaFiller("network");
+                ws.send(JSON.stringify({ type: "networkHint" }));
               }
-            }, 4500);
+            }, 3800);
           }
         }
       }
@@ -718,20 +542,10 @@ export function useSantaPhone() {
         if (msg.type === "audio" && msg.data) {
           santaHasRespondedThisTurnRef.current = true;
           cancelTimers();
-
-          if (isFillerPlayingRef.current) {
-            pendingSantaChunksRef.current.push(msg.data);
-          } else {
-            void player.ensureResumed().then(() => {
-              player.enqueuePcm24k(msg.data!, true);
-            });
-          }
+          void player.ensureResumed().then(() => {
+            player.enqueuePcm24k(msg.data!, true);
+          });
         } else if (msg.type === "interrupted") {
-          pendingSantaChunksRef.current = [];
-          if (isFillerPlayingRef.current) {
-            player.stopIvr();
-            isFillerPlayingRef.current = false;
-          }
           player.clearPcmQueue();
           currentSantaTranscriptIdRef.current = null;
         } else if (msg.type === "inputTranscript" && msg.text) {
@@ -746,14 +560,16 @@ export function useSantaPhone() {
           santaHasRespondedThisTurnRef.current = true;
           cancelTimers();
           currentChildTranscriptIdRef.current = null;
-          currentSantaTranscriptIdRef.current = appendTranscript(
-            "santa",
-            "Père Noël",
-            msg.text,
-            currentSantaTranscriptIdRef.current
-          );
+          const cleanText = msg.text.replace(/\([^)]*\)\s*/g, "");
+          if (cleanText) {
+            currentSantaTranscriptIdRef.current = appendTranscript(
+              "santa",
+              "Père Noël",
+              cleanText,
+              currentSantaTranscriptIdRef.current
+            );
+          }
         } else if (msg.type === "turnComplete") {
-          // Track repeated child phrases so we can remind Santa gently if needed
           if (currentChildTranscriptIdRef.current) {
             setTranscripts((prev) => {
               const latest = prev.find(
@@ -769,7 +585,7 @@ export function useSantaPhone() {
                   ws.send(
                     JSON.stringify({
                       type: "text",
-                      text: "[Note interne : l'enfant vient de répéter la même information. Confirme simplement avec chaleur que tu l'as bien notée et pose une question différente sur un autre sujet de Noël, sans te répéter.]",
+                      text: "[Note interne : l'enfant vient de répéter la même chose. Confirme brièvement que c'est bien noté et change de sujet vers un autre détail de Noël sans te répéter.]",
                     })
                   );
                 }
@@ -792,11 +608,8 @@ export function useSantaPhone() {
 
     ws.onerror = () => {
       if (callSessionIdRef.current !== sessionId) return;
-      if (phaseRef.current === "santa_live") {
-        triggerSantaFiller("network");
-      }
       setErrorMessage(
-        "La ligne avec le Pôle Nord grésille. Vérifiez votre connexion."
+        "La ligne avec le Pôle Nord grésille. Vérifiez votre connexion ou changez d'endroit."
       );
     };
 
@@ -807,12 +620,7 @@ export function useSantaPhone() {
         setPhase("ivr_welcome");
       }
     };
-  }, [
-    appendTranscript,
-    cancelTimers,
-    preloadSantaFillers,
-    triggerSantaFiller,
-  ]);
+  }, [appendTranscript, cancelTimers]);
 
   const startCall = useCallback(async () => {
     if (phaseRef.current !== "idle" && phaseRef.current !== "ended") return;
@@ -845,7 +653,6 @@ export function useSantaPhone() {
       () => speakerRef.current
     );
 
-    void preloadSantaFillers();
     const welcomePromise = fetchIvrAudio("welcome").catch((err: unknown) => ({
       error:
         err instanceof Error
@@ -877,13 +684,7 @@ export function useSantaPhone() {
       }
       await player.playWavBase64(result.audioBase64);
     }, 3600);
-  }, [
-    appendTranscript,
-    cleanupMediaAndSocket,
-    dialedNumber,
-    fetchIvrAudio,
-    preloadSantaFillers,
-  ]);
+  }, [appendTranscript, cleanupMediaAndSocket, dialedNumber, fetchIvrAudio]);
 
   const pressDigit = useCallback(
     (digit: string) => {
