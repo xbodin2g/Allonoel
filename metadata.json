@@ -1,0 +1,6 @@
+{
+  "name": "Allo Père Noël",
+  "description": "Téléphone interactif du Pôle Nord permettant aux enfants d'appeler l'atelier des lutins et de discuter en direct avec le Père Noël grâce à Gemini Live.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
