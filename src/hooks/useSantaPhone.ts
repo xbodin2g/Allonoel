@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  OFFLINE_IVR_CATALOG,
+  OFFLINE_SANTA_CLIPS,
+  hasStoryNoIntent,
+} from "@/src/lib/offlineAudioCatalog";
+import {
   PhoneOutputPlayer,
   encodeFloat32ToPcm16Buffer,
   playDtmfTone,
@@ -74,6 +79,13 @@ export function useSantaPhone() {
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const needsSantaReconnectRef = useRef<boolean>(false);
   const hasAutoReconnectedRef = useRef<boolean>(false);
+  const backendModeRef = useRef<"unknown" | "live" | "static">("unknown");
+  const speechRecognitionRef = useRef<{
+    stop?: () => void;
+    abort?: () => void;
+  } | null>(null);
+  const offlineSilenceTimerRef = useRef<number | null>(null);
+  const offlineAdvanceTimerRef = useRef<number | null>(null);
   const ivrCacheRef = useRef<
     Map<string, { audioBase64: string; transcript: string }>
   >(new Map());
@@ -261,6 +273,37 @@ export function useSantaPhone() {
     );
   }, []);
 
+  const probeBackendAvailability = useCallback(async (): Promise<boolean> => {
+    if (backendModeRef.current === "live") return true;
+    if (backendModeRef.current === "static") return false;
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1600);
+    try {
+      const res = await fetch("./api/health", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      const ct = res.headers.get("content-type") || "";
+      if (!res.ok || !ct.includes("application/json")) {
+        backendModeRef.current = "static";
+        return false;
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        hasApiKey?: boolean;
+      };
+      const hasLive = Boolean(data.ok && data.hasApiKey);
+      backendModeRef.current = hasLive ? "live" : "static";
+      return hasLive;
+    } catch {
+      clearTimeout(timer);
+      backendModeRef.current = "static";
+      return false;
+    }
+  }, []);
+
   const cancelTimers = useCallback(() => {
     if (waitingForResponseTimerRef.current !== null) {
       clearTimeout(waitingForResponseTimerRef.current);
@@ -269,6 +312,14 @@ export function useSantaPhone() {
     if (networkStallTimerRef.current !== null) {
       clearTimeout(networkStallTimerRef.current);
       networkStallTimerRef.current = null;
+    }
+    if (offlineSilenceTimerRef.current !== null) {
+      clearTimeout(offlineSilenceTimerRef.current);
+      offlineSilenceTimerRef.current = null;
+    }
+    if (offlineAdvanceTimerRef.current !== null) {
+      clearTimeout(offlineAdvanceTimerRef.current);
+      offlineAdvanceTimerRef.current = null;
     }
   }, []);
 
@@ -414,6 +465,52 @@ export function useSantaPhone() {
         }
       };
 
+      const playOfflineIvrFallback = async () => {
+        if (!isValid()) return;
+        clearNoAudioTimer();
+        closeIvrStreamSocket();
+        const offlineClip = OFFLINE_IVR_CATALOG[kind];
+        try {
+          await options.onBeforeAudio?.();
+          if (!isValid()) return;
+          if (offlineClip.transcript && !transcriptAppended) {
+            transcriptAppended = true;
+            appendTranscript(
+              options.speaker,
+              options.label,
+              offlineClip.transcript
+            );
+          }
+          await player.playAudioUrl(offlineClip.url, {
+            withSongBackdrop: options.withSongBackdrop,
+            onEnded: () => {
+              if (isValid()) options.onEnded?.();
+            },
+          });
+        } catch (err: unknown) {
+          if (isValid()) {
+            options.onError?.(
+              err instanceof Error
+                ? err.message
+                : "Erreur audio avec l'Atelier du Père Noël."
+            );
+          }
+        }
+      };
+
+      // Probe static vs live backend once so GitHub Pages skips doomed WebSocket attempts immediately
+      if (backendModeRef.current === "unknown") {
+        const hasBackend = await probeBackendAvailability();
+        if (!isValid()) return;
+        if (!hasBackend) {
+          await playOfflineIvrFallback();
+          return;
+        }
+      } else if (backendModeRef.current === "static") {
+        await playOfflineIvrFallback();
+        return;
+      }
+
       const startEndPolling = () => {
         if (ivrStreamEndPollRef.current !== null) {
           clearInterval(ivrStreamEndPollRef.current);
@@ -493,14 +590,10 @@ export function useSantaPhone() {
               if (isValid()) options.onEnded?.();
             },
           });
-        } catch (err: unknown) {
-          if (isValid()) {
-            options.onError?.(
-              err instanceof Error
-                ? err.message
-                : "Erreur audio avec l'Atelier du Père Noël."
-            );
-          }
+        } catch {
+          // Seamless fallback to bundled MP3 clips when running on static hosting or offline
+          backendModeRef.current = "static";
+          await playOfflineIvrFallback();
         }
       };
 
@@ -616,6 +709,7 @@ export function useSantaPhone() {
       clearIvrAndAutoHangUpTimers,
       closeIvrStreamSocket,
       fetchIvrAudio,
+      probeBackendAvailability,
     ]
   );
 
@@ -659,6 +753,14 @@ export function useSantaPhone() {
         // ignore
       }
       wsRef.current = null;
+    }
+    if (speechRecognitionRef.current) {
+      try {
+        speechRecognitionRef.current.abort?.();
+      } catch {
+        // ignore
+      }
+      speechRecognitionRef.current = null;
     }
     if (playerRef.current) {
       playerRef.current.close();
@@ -882,6 +984,14 @@ export function useSantaPhone() {
       }
       wsRef.current = null;
     }
+    if (speechRecognitionRef.current) {
+      try {
+        speechRecognitionRef.current.abort?.();
+      } catch {
+        // ignore
+      }
+      speechRecognitionRef.current = null;
+    }
     santaHasRespondedThisTurnRef.current = false;
     lastChildUtteranceRef.current = "";
     void acquireWakeLock();
@@ -948,13 +1058,6 @@ export function useSantaPhone() {
     processor.connect(silentGain);
     silentGain.connect(inputCtx.destination);
 
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = new URL("./ws/santa-live", window.location.href);
-    wsUrl.protocol = protocol;
-    const ws = new WebSocket(wsUrl.toString());
-    ws.binaryType = "arraybuffer";
-    wsRef.current = ws;
-
     speechStateRef.current = {
       speaking: false,
       startedAt: 0,
@@ -965,6 +1068,313 @@ export function useSantaPhone() {
       streamActiveUntil: 0,
       preRoll: [],
     };
+
+    const startOfflineSantaSession = () => {
+      if (callSessionIdRef.current !== sessionId) return;
+      setPhase("santa_live");
+      setIsKeypadOpen(false);
+
+      let step = 0;
+      let waitingForChild = false;
+      let askedLouderForStep = false;
+      let askedStillThereForStep = false;
+      let isPlayingClip = false;
+      let recognizedTurnText = "";
+
+      const clearOfflineTimers = () => {
+        if (offlineSilenceTimerRef.current !== null) {
+          clearTimeout(offlineSilenceTimerRef.current);
+          offlineSilenceTimerRef.current = null;
+        }
+        if (offlineAdvanceTimerRef.current !== null) {
+          clearTimeout(offlineAdvanceTimerRef.current);
+          offlineAdvanceTimerRef.current = null;
+        }
+      };
+
+      const stopRecognition = () => {
+        if (speechRecognitionRef.current) {
+          try {
+            speechRecognitionRef.current.stop?.();
+          } catch {
+            // ignore
+          }
+          speechRecognitionRef.current = null;
+        }
+      };
+
+      // Optional browser SpeechRecognition on non-iOS browsers for story Yes/No detection & transcript display
+      const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
+      type SpeechRecInstance = {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult:
+          | ((e: {
+              resultIndex: number;
+              results: ArrayLike<{
+                isFinal: boolean;
+                0: { transcript: string };
+              }>;
+            }) => void)
+          | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+      const win = window as unknown as {
+        SpeechRecognition?: new () => SpeechRecInstance;
+        webkitSpeechRecognition?: new () => SpeechRecInstance;
+      };
+      const SpeechRecCtor = !isIos
+        ? win.SpeechRecognition || win.webkitSpeechRecognition
+        : undefined;
+
+      if (SpeechRecCtor && navigator.onLine) {
+        try {
+          const rec = new SpeechRecCtor();
+          rec.lang = "fr-FR";
+          rec.continuous = true;
+          rec.interimResults = false;
+          rec.onresult = (e) => {
+            if (!waitingForChild || callSessionIdRef.current !== sessionId) {
+              return;
+            }
+            for (let i = e.resultIndex; i < e.results.length; i++) {
+              const res = e.results[i];
+              if (res?.isFinal && res[0]?.transcript) {
+                recognizedTurnText =
+                  `${recognizedTurnText} ${res[0].transcript}`.trim();
+              }
+            }
+          };
+          rec.onerror = () => {
+            // Speech recognition unavailable or offline; pure VAD handles the call
+          };
+          rec.onend = () => {
+            if (
+              speechRecognitionRef.current === rec &&
+              callSessionIdRef.current === sessionId &&
+              phaseRef.current === "santa_live" &&
+              step < 5
+            ) {
+              try {
+                rec.start();
+              } catch {
+                // ignore restart failures
+              }
+            }
+          };
+          rec.start();
+          speechRecognitionRef.current = rec;
+        } catch {
+          // ignore SpeechRecognition init failure
+        }
+      }
+
+      const scheduleSilenceWatchdog = () => {
+        clearOfflineTimers();
+        offlineSilenceTimerRef.current = window.setTimeout(() => {
+          if (
+            callSessionIdRef.current !== sessionId ||
+            phaseRef.current !== "santa_live" ||
+            !waitingForChild ||
+            isPlayingClip
+          ) {
+            return;
+          }
+          if (!askedStillThereForStep) {
+            askedStillThereForStep = true;
+            void playSantaClip(OFFLINE_SANTA_CLIPS.stillThere);
+          } else {
+            void advanceOfflineStep("");
+          }
+        }, 9500);
+      };
+
+      const playSantaClip = async (
+        clip: { url: string; transcript: string },
+        opts?: { hangUpAfter?: boolean }
+      ) => {
+        if (callSessionIdRef.current !== sessionId) return;
+        waitingForChild = false;
+        isPlayingClip = true;
+        clearOfflineTimers();
+        appendTranscript("santa", "Père Noël", clip.transcript);
+        try {
+          await player.playAudioUrl(clip.url, {
+            santaTone: true,
+            onEnded: () => {
+              if (callSessionIdRef.current !== sessionId) return;
+              isPlayingClip = false;
+              if (opts?.hangUpAfter) {
+                stopRecognition();
+                ivrIdleTimerRef.current = window.setTimeout(() => {
+                  if (callSessionIdRef.current === sessionId) {
+                    hangUp();
+                  }
+                }, 450);
+              } else {
+                waitingForChild = true;
+                recognizedTurnText = "";
+                speechStateRef.current.speaking = false;
+                speechStateRef.current.handledSilenceForTurn = true;
+                scheduleSilenceWatchdog();
+              }
+            },
+          });
+        } catch {
+          isPlayingClip = false;
+          if (opts?.hangUpAfter && callSessionIdRef.current === sessionId) {
+            stopRecognition();
+            hangUp();
+          }
+        }
+      };
+
+      const advanceOfflineStep = async (spokenText: string) => {
+        if (callSessionIdRef.current !== sessionId) return;
+        clearOfflineTimers();
+        waitingForChild = false;
+
+        const cleanSpoken = spokenText.trim();
+        if (cleanSpoken) {
+          appendTranscript("child", "Vous", cleanSpoken);
+        }
+
+        if (step === 0) {
+          step = 1;
+          askedLouderForStep = false;
+          askedStillThereForStep = false;
+          const clip =
+            OFFLINE_SANTA_CLIPS.afterName[Math.floor(Math.random() * 2)];
+          await playSantaClip(clip);
+        } else if (step === 1) {
+          step = 2;
+          askedLouderForStep = false;
+          askedStillThereForStep = false;
+          await playSantaClip(OFFLINE_SANTA_CLIPS.afterAge);
+        } else if (step === 2) {
+          step = 3;
+          askedLouderForStep = false;
+          askedStillThereForStep = false;
+          const clip =
+            OFFLINE_SANTA_CLIPS.afterSage[Math.floor(Math.random() * 2)];
+          await playSantaClip(clip);
+        } else if (step === 3) {
+          step = 4;
+          askedLouderForStep = false;
+          askedStillThereForStep = false;
+          await playSantaClip(OFFLINE_SANTA_CLIPS.afterGift);
+        } else if (step === 4) {
+          step = 5;
+          stopRecognition();
+          if (hasStoryNoIntent(cleanSpoken)) {
+            await playSantaClip(OFFLINE_SANTA_CLIPS.noStoryBye, {
+              hangUpAfter: true,
+            });
+          } else {
+            const story =
+              OFFLINE_SANTA_CLIPS.stories[Math.floor(Math.random() * 2)];
+            await playSantaClip(story, { hangUpAfter: true });
+          }
+        }
+      };
+
+      processor.onaudioprocess = (event) => {
+        if (callSessionIdRef.current !== sessionId) return;
+        const inputData = event.inputBuffer.getChannelData(0);
+        const st = speechStateRef.current;
+
+        if (mutedRef.current) {
+          setMicLevel(0);
+          return;
+        }
+
+        let sum = 0;
+        for (let i = 0; i < inputData.length; i++) {
+          sum += inputData[i] * inputData[i];
+        }
+        const rms = Math.sqrt(sum / inputData.length);
+        setMicLevel(Math.min(1, rms * 4.5));
+
+        if (!waitingForChild || isPlayingClip || step >= 5) {
+          if (!isPlayingClip) {
+            st.noiseFloor = Math.min(
+              0.015,
+              Math.max(0.0035, st.noiseFloor * 0.96 + rms * 0.04)
+            );
+          }
+          return;
+        }
+
+        const now = Date.now();
+        const speechThreshold = Math.max(0.008, st.noiseFloor * 2.0);
+        const isSpeechFrame = rms > speechThreshold;
+
+        if (!isSpeechFrame) {
+          st.noiseFloor = Math.min(
+            0.015,
+            Math.max(0.0035, st.noiseFloor * 0.96 + rms * 0.04)
+          );
+        } else {
+          st.lastSoundAt = now;
+          clearOfflineTimers();
+          if (!st.speaking) {
+            st.speaking = true;
+            st.startedAt = now;
+            st.peakRms = rms;
+            st.handledSilenceForTurn = false;
+          } else if (rms > st.peakRms) {
+            st.peakRms = rms;
+          }
+        }
+
+        if (
+          !isSpeechFrame &&
+          st.speaking &&
+          !st.handledSilenceForTurn &&
+          now - st.lastSoundAt > 560
+        ) {
+          const speechDuration = st.lastSoundAt - st.startedAt;
+          st.speaking = false;
+          st.handledSilenceForTurn = true;
+
+          if (speechDuration > 250) {
+            if (st.peakRms < 0.014 && !askedLouderForStep) {
+              askedLouderForStep = true;
+              void playSantaClip(OFFLINE_SANTA_CLIPS.louder);
+            } else {
+              waitingForChild = false;
+              // Brief pause so SpeechRecognition can flush its final words before advancing
+              offlineAdvanceTimerRef.current = window.setTimeout(() => {
+                void advanceOfflineStep(recognizedTurnText);
+              }, 240);
+            }
+          } else {
+            scheduleSilenceWatchdog();
+          }
+        }
+      };
+
+      void playSantaClip(OFFLINE_SANTA_CLIPS.greeting);
+    };
+
+    const hasLiveBackend = await probeBackendAvailability();
+    if (callSessionIdRef.current !== sessionId) return;
+    if (!hasLiveBackend) {
+      startOfflineSantaSession();
+      return;
+    }
+
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = new URL("./ws/santa-live", window.location.href);
+    wsUrl.protocol = protocol;
+    const ws = new WebSocket(wsUrl.toString());
+    ws.binaryType = "arraybuffer";
+    wsRef.current = ws;
 
     let santaCallEnding = false;
 
@@ -1206,6 +1616,21 @@ export function useSantaPhone() {
             }
           }, 150);
         } else if (msg.type === "error") {
+          if (!santaHasRespondedThisTurnRef.current) {
+            ws.onopen = null;
+            ws.onmessage = null;
+            ws.onerror = null;
+            ws.onclose = null;
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+            if (wsRef.current === ws) wsRef.current = null;
+            backendModeRef.current = "static";
+            startOfflineSantaSession();
+            return;
+          }
           setErrorMessage(
             msg.message ?? "Erreur de connexion avec le Père Noël."
           );
@@ -1217,6 +1642,7 @@ export function useSantaPhone() {
 
     ws.onerror = () => {
       if (callSessionIdRef.current !== sessionId) return;
+      if (phaseRef.current === "connecting_santa") return;
       setErrorMessage(
         "La ligne avec le Pôle Nord grésille. Vérifiez votre connexion ou changez d'endroit."
       );
@@ -1225,8 +1651,9 @@ export function useSantaPhone() {
     ws.onclose = () => {
       if (callSessionIdRef.current !== sessionId) return;
       if (phaseRef.current === "connecting_santa") {
-        setErrorMessage("Impossible de joindre le Père Noël pour le moment.");
-        setPhase("ivr_welcome");
+        if (wsRef.current === ws) wsRef.current = null;
+        backendModeRef.current = "static";
+        startOfflineSantaSession();
       } else if (phaseRef.current === "santa_live" && !santaCallEnding) {
         if (document.visibilityState !== "visible") {
           needsSantaReconnectRef.current = true;
@@ -1247,6 +1674,7 @@ export function useSantaPhone() {
     clearIvrAndAutoHangUpTimers,
     closeIvrStreamSocket,
     hangUp,
+    probeBackendAvailability,
   ]);
 
   // Keep Screen Wake Lock active and resume suspended AudioContexts when returning from screen sleep / app switch
@@ -1315,6 +1743,7 @@ export function useSantaPhone() {
     playerRef.current = player;
     void player.ensureResumed();
     void acquireWakeLock();
+    void probeBackendAvailability();
 
     void (async () => {
       try {
@@ -1398,6 +1827,7 @@ export function useSantaPhone() {
     dialedNumber,
     playIvrKind,
     playNotUnderstood,
+    probeBackendAvailability,
   ]);
 
   const pressDigit = useCallback(
@@ -1459,17 +1889,21 @@ export function useSantaPhone() {
     return {
       nameMentioned:
         /je m'appelle|mon nom|moi c'est|c'est /.test(allChildText) ||
-        (/enchanté|content de te parler/.test(allSantaText) &&
-          allChildText.length > 4),
-      ageMentioned: /\b\d{1,2}\s*ans\b|\bun an\b/.test(allChildText),
+        (/enchanté|content de te parler|quel âge as-tu/.test(allSantaText) &&
+          (allChildText.length > 4 || /quel âge as-tu/.test(allSantaText))),
+      ageMentioned:
+        /\b\d{1,2}\s*ans\b|\bun an\b/.test(allChildText) ||
+        /bien sage cette année/.test(allSantaText),
       goodBehaviorMentioned:
-        /\bsage\b|\boui\b|\bgentil|\bgentille|\bécole|\bbien\b/.test(
+        (/\bsage\b|\boui\b|\bgentil|\bgentille|\bécole|\bbien\b/.test(
           allChildText
-        ) && /sage/.test(allSantaText),
+        ) &&
+          /sage/.test(allSantaText)) ||
+        /quel beau cadeau|quel cadeau souhaites-tu/.test(allSantaText),
       wishesMentioned:
         /cadeau|voudrais|aimerai|liste|noël|vélo|poupée|lego|jeu|train|livre|jouet|peluche/.test(
           allChildText
-        ),
+        ) || /histoire de noël|hotte magique/.test(allSantaText),
     };
   })();
 

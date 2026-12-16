@@ -308,6 +308,8 @@ export class PhoneOutputPlayer {
   private activeSources = new Set<AudioBufferSourceNode>();
   private ivrSource: AudioBufferSourceNode | null = null;
   private stopMusicBox: (() => void) | null = null;
+  private ivrLoadToken = 0;
+  private urlBufferCache = new Map<string, AudioBuffer>();
 
   constructor(speakerOn = true) {
     const AudioCtx =
@@ -446,8 +448,8 @@ export class PhoneOutputPlayer {
     this.stopMusicBackdrop();
   }
 
-  public async playWavBase64(
-    base64Wav: string,
+  public async playAudioUrl(
+    url: string,
     options?: {
       withSongBackdrop?: boolean;
       santaTone?: boolean;
@@ -455,14 +457,23 @@ export class PhoneOutputPlayer {
     }
   ) {
     this.stopIvr();
+    const token = ++this.ivrLoadToken;
     await this.ensureResumed();
+    if (this.ivrLoadToken !== token) return;
 
-    const bytes = base64ToUint8Array(base64Wav);
-    const arrayBuffer = bytes.buffer.slice(
-      bytes.byteOffset,
-      bytes.byteOffset + bytes.byteLength
-    ) as ArrayBuffer;
-    const decoded = await this.ctx.decodeAudioData(arrayBuffer);
+    let decoded = this.urlBufferCache.get(url);
+    if (!decoded) {
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new Error(`Impossible de charger l'audio (${res.status}).`);
+      }
+      const arrayBuffer = await res.arrayBuffer();
+      if (this.ivrLoadToken !== token) return;
+      decoded = await this.ctx.decodeAudioData(arrayBuffer);
+      this.urlBufferCache.set(url, decoded);
+    }
+
+    if (this.ivrLoadToken !== token) return;
 
     const source = this.ctx.createBufferSource();
     source.buffer = decoded;
@@ -478,12 +489,57 @@ export class PhoneOutputPlayer {
         this.ivrSource = null;
       }
       this.stopMusicBackdrop();
-      options?.onEnded?.();
+      if (this.ivrLoadToken === token) {
+        options?.onEnded?.();
+      }
+    };
+    source.start(0);
+  }
+
+  public async playWavBase64(
+    base64Wav: string,
+    options?: {
+      withSongBackdrop?: boolean;
+      santaTone?: boolean;
+      onEnded?: () => void;
+    }
+  ) {
+    this.stopIvr();
+    const token = ++this.ivrLoadToken;
+    await this.ensureResumed();
+    if (this.ivrLoadToken !== token) return;
+
+    const bytes = base64ToUint8Array(base64Wav);
+    const arrayBuffer = bytes.buffer.slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength
+    ) as ArrayBuffer;
+    const decoded = await this.ctx.decodeAudioData(arrayBuffer);
+    if (this.ivrLoadToken !== token) return;
+
+    const source = this.ctx.createBufferSource();
+    source.buffer = decoded;
+    source.connect(options?.santaTone ? this.santaLowShelf : this.masterGain);
+
+    if (options?.withSongBackdrop) {
+      this.startMusicBackdrop();
+    }
+
+    this.ivrSource = source;
+    source.onended = () => {
+      if (this.ivrSource === source) {
+        this.ivrSource = null;
+      }
+      this.stopMusicBackdrop();
+      if (this.ivrLoadToken === token) {
+        options?.onEnded?.();
+      }
     };
     source.start(0);
   }
 
   public stopIvr() {
+    this.ivrLoadToken += 1;
     if (this.ivrSource) {
       try {
         this.ivrSource.onended = null;
